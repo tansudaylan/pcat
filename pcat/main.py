@@ -448,7 +448,69 @@ def _retr_posterior_summary_channels(gdatfinl, gdatmodi, strgpdfn):
     for name in getattr(gdatmodi, 'liststrgvarbarrysamp', []):
         if name.startswith('hist') and hasattr(gdatfinl, 'list' + strgpdfn + name) and name not in channels:
             channels.append(name)
+    for name in ('cntpmodl', 'cntpresi'):
+        if hasattr(gdatfinl, 'list' + strgpdfn + name) and name not in channels:
+            channels.append(name)
     return channels
+
+
+def _set_posterior_median_count_maps(gdatfinl, strgpdfn):
+    """Store the pixelwise posterior-median model and corresponding residual."""
+    models = getattr(gdatfinl, 'list' + strgpdfn + 'cntpmodl', None)
+    data = getattr(gdatfinl, 'cntpdata', None)
+    if models is None or data is None:
+        return
+    models = np.asarray(models)
+    data = np.asarray(data)
+    if models.ndim != data.ndim + 1 or models.shape[1:] != data.shape or models.shape[0] == 0:
+        return
+    model_median = np.nanmedian(models, axis=0)
+    setattr(gdatfinl, 'medi' + strgpdfn + 'cntpmodl', model_median)
+    setattr(gdatfinl, 'medi' + strgpdfn + 'cntpresi', data - model_median)
+
+
+def _retr_count_map_summary(strgstat, strgvarb, strgmome):
+    """Use posterior medians for final model and residual maps."""
+    if strgstat == 'pdfn' and strgvarb in ('cntpmodl', 'cntpresi'):
+        return 'medi'
+    return strgmome
+
+
+def _plot_mcmc_log_probabilities(gdat, strgpdfn):
+    """Plot recorded log probabilities against sweep, retaining burn-in."""
+    history = getattr(gdat, 'list' + strgpdfn + 'logprob', None)
+    chain_count = int(getattr(gdat, 'numbproc', 1))
+    burn = int(gdat.numbburn)
+    sparse = False
+    if history is not None:
+        history = np.asarray(history, dtype=float).reshape(-1, chain_count, 3)
+        sweeps = np.arange(history.shape[0])
+    else:
+        snapshots = sorted(getattr(gdat, 'listanimstate', []), key=lambda snapshot: snapshot['cntrswep'])
+        if not snapshots:
+            print('Skipping MCMC probability trace because no sweep history was recorded.')
+            return None
+        sweeps = np.array([snapshot['cntrswep'] for snapshot in snapshots])
+        likelihood = np.array([snapshot['lliktotl'] for snapshot in snapshots])
+        posterior = np.array([snapshot['lpostotl'] for snapshot in snapshots])
+        prior = posterior - likelihood if strgpdfn == 'post' else posterior
+        history = np.stack((likelihood, prior, likelihood + prior), axis=-1)[:, None, :]
+        chain_count = 1
+        sparse = True
+    figure, axes = plt.subplots(3, 1, figsize=(10, 7), sharex=True, constrained_layout=True)
+    for column, (axis, label) in enumerate(zip(axes, ('Log likelihood', 'Log prior', 'Log posterior'))):
+        for chain in range(chain_count):
+            axis.plot(sweeps, history[:, chain, column], marker='.' if sparse else None,
+                      linewidth=0.9, label='Chain %d' % (chain + 1))
+        axis.axvline(burn, color='black', linestyle='--', linewidth=1.2, label='End of burn-in')
+        axis.set_ylabel(label)
+        axis.grid(False)
+    axes[0].legend(loc='best', fancybox=True, framealpha=1.)
+    if sparse:
+        axes[0].set_title('Recorded snapshots of chain 1')
+    axes[-1].set_xlabel('MCMC sweep index')
+    path = os.path.join(getattr(gdat, 'path' + strgpdfn + 'finl'), 'mcmc_log_probabilities')
+    return tdpy.save_figure(figure, path, typefileplot=gdat.typefileplot, close_figure=True)
 
 
 def _retr_persistent_element_parameter_indices(gmod, listindxelemfull):
@@ -543,6 +605,9 @@ def _retr_parameter_label(gmod, index):
     name = str(gmod.namepara.genr[index])
     label = getattr(getattr(gmod, 'labltotlpara', tdpy.gdatstrt()), name, None)
     if label is not None and str(label) != name:
+        if name.startswith(('xpos', 'ypos')):
+            for unit in ('arcsec', 'arcmin', 'deg'):
+                label = str(label).replace('[' + unit + ']', '[rad]')
         return str(label)
     match = re.match(r'^(.*)pop(\d+)(\d{4})$', name)
     if match is None:
@@ -3341,6 +3406,12 @@ def retr_fromgdat(gdat, gdatmodi, strgstat, strgmodl, strgvarb, strgpdfn, strgmo
                         _raise_missing(strgvarb)
                 elif strgvarb.startswith('cntp'):
                     _raise_missing(strgvarb)
+                elif strgvarb == 'llik':
+                    samples = getattr(gdat, 'list' + strgpdfn + strgvarb, None)
+                    if samples is None or np.size(samples) == 0:
+                        _raise_missing(strgvarb)
+                    summary = np.median if strgmome == 'medi' else np.mean
+                    varb = summary(samples, axis=0)
                 else:
                     varb = np.zeros_like(gdat.cntpdata)
 
@@ -3783,6 +3854,8 @@ def init_image( \
     # survive the HST init_image -> init(gdat.__dict__) pathway.
     for attr, valu in dictpcat.items():
         setattr(gdat, attr, valu)
+    if 'varidata' in dictpcat:
+        gdat.boolvaridatauser = dictpcat['varidata'] is not None
 
     print('gdat.typeexpr')
     print(gdat.typeexpr)
@@ -4668,7 +4741,7 @@ def init_image( \
             retr_refrchanfinl(gdat)
     
     if gdat.typeexpr.startswith('HST_WFC3'):
-        boollenshost = True
+        boollenshost = getattr(gdat.fitt, 'boollenshost', True)
     else:
         boollenshost = False
     setp_varb(gdat, 'boollenshost', valu=boollenshost)
@@ -4687,7 +4760,7 @@ def init_image( \
     setp_varb(gdat, 'boollens', valu=boollens)
   
     if gdat.typeexpr.startswith('HST_WFC3'):
-        boolemishost = True
+        boolemishost = getattr(gdat.fitt, 'boolemishost', True)
     else:
         boolemishost = False
     setp_varb(gdat, 'boolemishost', valu=boolemishost)
@@ -5889,7 +5962,7 @@ def setp_modlemis_finl(gdat, strgmodl='fitt'):
     gdat.cmappercresi = 'coolwarm'
     
     gdat.scalpara.cntpresi = 'asnh'
-    gdat.cmappara.cntpresi = make_cmapdivg('Red', 'Orange')
+    gdat.cmappara.cntpresi = 'RdBu_r'
 
     setp_varb(gdat, 'conv', minm=1e-2, maxm=10., labl=[r'$\kappa$', ''], cmap='Purples', scal='logt')
     setp_varb(gdat, 's2nr', minm=0., maxm=10., labl=['SNR', ''], cmap='magma', scal='asnh')
@@ -7565,7 +7638,7 @@ def retr_imag(gdat, axis, maps, strgstat, strgmodl, strgcbar, indxenerplot=None,
         gmod = gdat
 
     if not hasattr(gdat.scalpara, strgcbar):
-        setattr(gdat.scalpara, strgcbar, 'self')
+        setattr(gdat.scalpara, strgcbar, getattr(gmod, 'scal' + strgcbar, 'self'))
     if not hasattr(gdat.cmappara, strgcbar):
         setattr(gdat.cmappara, strgcbar, 'viridis')
     if not hasattr(gdat.minmpara, strgcbar):
@@ -7601,6 +7674,17 @@ def make_cbar(gdat, axis, imag, strgvarb):
     
     # make a color bar
     cbar = plt.colorbar(imag, ax=axis, fraction=0.05, aspect=15)
+    from matplotlib.ticker import FuncFormatter
+
+    scale = getattr(getattr(gdat, 'scalpara', None), strgvarb, 'self')
+    if scale in ('asnh', 'logt'):
+        inverse = np.sinh if scale == 'asnh' else lambda value: 10. ** value
+        cbar.formatter = FuncFormatter(lambda value, position: '%.3g' % inverse(value))
+        cbar.update_ticks()
+    labels = {'cntpdata': 'Data / model [native units]', 'cntpmodl': 'Model [native units]',
+              'cntpresi': 'Data - model [native units]', 'llikmaps': 'Log likelihood'}
+    if strgvarb in labels:
+        cbar.set_label(labels[strgvarb])
     
     #if hasattr(gdat.valutickmajrpara, strgvarb):
     #    valutickmajr = getattr(gdat.valutickmajrpara, strgvarb)
@@ -7639,11 +7723,14 @@ def make_legdmaps(gdat, strgstat, strgmodl, axis, mosa=False, assc=False):
             colr = retr_colr(gdat, strgstat, strgmodl, l)
             if strgstat == 'pdfn':
                 labl = _retr_population_legend_label(gmod, l, 'Condensed')
+                colr = 'tab:cyan'
             else:
                 labl = _retr_population_legend_label(gmod, l, 'Sample')
             boolhaselem = hasattr(gmod, 'maxmpara') and hasattr(gmod.maxmpara, 'numbelem') and l < len(gmod.maxmpara.numbelem) and not gmod.maxmpara.numbelem[l] == 0
             if boolhaselem:
                 mrkr = gmod.listelemmrkr[l] if hasattr(gmod, 'listelemmrkr') and l < len(gmod.listelemmrkr) else 'o'
+                if strgstat == 'pdfn':
+                    mrkr = '+'
                 axis.scatter(gdat.anglfact * gdat.maxmgangdata * 5., gdat.anglfact * gdat.maxmgangdata * 5, s=50, alpha=gdat.alphelem, \
                                                                         label=labl, marker=mrkr, lw=gdat.mrkrlinewdth, color=colr)
     
@@ -7862,13 +7949,8 @@ def supr_fram(gdat, gdatmodi, strgstat, strgmodl, axis, indxpoplplot=-1, assc=Fa
         mrkrsize = retr_mrkrsize(gdat, strgmodl, ampl, gmod.nameparagenrelemampl[l])
         
         colr = retr_colr(gdat, strgstat, strgmodl, l)
-        axis.scatter(gdat.anglfact * xpos, gdat.anglfact * ypos, s=mrkrsize, \
-                                    label='Condensed', marker=gmod.listelemmrkr[l], color='black', lw=gdat.mrkrlinewdth)
-        for indxcond, r in enumerate(gdat.indxprvlhigh):
-            xpos = np.asarray(gdat.dictglob['liststkscond'][r]['xpos']).reshape(-1)
-            ypos = np.asarray(gdat.dictglob['liststkscond'][r]['ypos']).reshape(-1)
-            axis.scatter(gdat.anglfact * xpos, gdat.anglfact * ypos, s=mrkrsize[indxcond], \
-                                                marker=gmod.listelemmrkr[l], color='black', alpha=0.1, lw=gdat.mrkrlinewdth)
+        axis.scatter(gdat.anglfact * xpos, gdat.anglfact * ypos, s=np.minimum(mrkrsize, 60.), \
+                                    label='Condensed', marker='+', color='tab:cyan', lw=1.)
 
 
 def retr_colr(gdat, strgstat, strgmodl, indxpopl=None):
@@ -11925,6 +12007,7 @@ def proc_finl(gdat=None, strgcnfg=None, strgpdfn='post', listnamevarbproc=None, 
     namecntpdata = 'pmea' + strgpdfn + 'cntpdata'
     namecntpmodl = 'pmea' + strgpdfn + 'cntpmodl'
     namecntpresi = 'pmea' + strgpdfn + 'cntpresi'
+    _set_posterior_median_count_maps(gdatfinl, strgpdfn)
     if not hasattr(gdatfinl, namecntpresi) and hasattr(gdatfinl, namecntpdata) and hasattr(gdatfinl, namecntpmodl):
         setattr(gdatfinl, namecntpresi, getattr(gdatfinl, namecntpdata) - getattr(gdatfinl, namecntpmodl))
     if not hasattr(gdatfinl, 'indxtermlacp') or gdatfinl.indxtermlacp is None:
@@ -12016,7 +12099,9 @@ def _plot_finl_lpdf_fallback(gdat, strgpdfn):
     if pathfinl is None:
         return
 
-    for strgpdfntemp in ['lpritotl', 'lliktotl']:
+    _plot_mcmc_log_probabilities(gdat, strgpdfn)
+
+    for strgpdfntemp in ['lpritotl', 'lliktotl', 'lpostotl']:
         listname = 'list' + strgpdfn + strgpdfntemp
         if not hasattr(gdat, listname):
             continue
@@ -12320,8 +12405,22 @@ def proc_cntpdata(gdat):
     if gdat.typedata == 'inpt':
         gdat.cntpdata = retr_cntp(gdat, gdat.sbrtdata)
     
-    # data variance
-    gdat.varidata = np.maximum(gdat.cntpdata, 1.)
+    # Keep an explicit variance map for Gaussian image likelihoods.
+    if getattr(gdat, 'boolvaridatauser', hasattr(gdat, 'varidata')):
+        rawvaridata = gdat.varidata
+        if np.ma.is_masked(rawvaridata):
+            raise ValueError('Explicit varidata must not contain masked values.')
+        varidata = np.asarray(rawvaridata)
+        if varidata.dtype.kind not in 'iuf':
+            raise ValueError('Explicit varidata must be real numeric values.')
+        if varidata.shape != gdat.cntpdata.shape:
+            raise ValueError('Explicit varidata shape must match cntpdata.')
+        varidata = np.asarray(varidata, dtype=float)
+        if not np.isfinite(varidata).all() or np.any(varidata <= 0):
+            raise ValueError('Explicit varidata must be finite and positive.')
+        gdat.varidata = varidata
+    else:
+        gdat.varidata = np.maximum(gdat.cntpdata, 1.)
 
     # correct the likelihoods for the constant data dependent factorial
     gdat.llikoffs = -sp.special.gammaln(gdat.cntpdata + 1)
@@ -12881,7 +12980,42 @@ def _write_proposal_candidate_frame(gdat, gdatmodi, accepted, pathout):
     return pathout
 
 
-def proc_anim(strgcnfg, pathbase=None):
+def _replot_animation_frames(gdat, snapshots, strgpdfn):
+    """Replay recorded models and catalogs without advancing the sampler."""
+    from .plotting import animation_states
+
+    context = deepcopy(gdat)
+    context.boolplotelem = False
+    context.lablsamp = getattr(context, 'lablsamp', 'Sample')
+    for snapshot in animation_states(snapshots):
+        worker = tdpy.gdatstrt()
+        worker.cntrswep = snapshot['cntrswep']
+        worker.this = tdpy.gdatstrt()
+        for name, value in snapshot.items():
+            setattr(worker.this, name, value)
+        context.fitt.this = worker.this
+        worker.this.llik = retr_llik_bind(context, 'fitt', snapshot['cntpmodl'])
+        for energy in context.indxener:
+            for quality in context.indxdqlt:
+                if context.numbpixl > 1:
+                    for variable in ('cntpdata', 'cntpmodl', 'cntpresi', 'llik'):
+                        plot_genemaps(context, worker, 'this', 'fitt', strgpdfn, variable,
+                                      energy, quality, strgcbar='llikmaps' if variable == 'llik' else None)
+                plot_scatcntp(context, worker, 'this', 'fitt', strgpdfn, quality, indxenerplot=energy)
+        for population, catalog in enumerate(snapshot.get('dictelem', [])):
+            for feature in context.fitt.namepara.genrelem[population]:
+                if feature not in catalog or not hasattr(context.blimpara, feature):
+                    continue
+                name = 'hist' + feature + 'pop%d' % population
+                bins = getattr(context.blimpara, feature)
+                setattr(worker.this, name, np.histogram(catalog[feature], bins=bins)[0])
+                plot_gene(context, worker, 'this', 'fitt', strgpdfn, name, 'bctr' + feature,
+                          histodim=True, boolhistprio=False, nameinte='histodim/',
+                          lablxdat=getattr(context.fitt.labltotlpara, feature + 'pop%d' % population, feature),
+                          lablydat='Number of sources', limtxdat=[bins[0], bins[-1]])
+
+
+def proc_anim(strgcnfg, pathbase=None, replot=False):
 
     if pathbase is None:
         pathbase = get_repository_path()
@@ -12899,6 +13033,10 @@ def proc_anim(strgcnfg, pathbase=None):
     for strgpdfn in gdat.liststrgpdfn:
         from PIL import Image
 
+        if replot:
+            if strgpdfn != 'post' or gdatfinlpost is None:
+                raise ValueError('Frame replay requires a saved posterior state')
+            _replot_animation_frames(gdat, gdatfinlpost, strgpdfn)
         pathplotcnfg = retr_pathplotcnfg(pathbase, strgcnfg)
         pathfram = os.path.join(pathplotcnfg, strgpdfn, 'fram')
         pathanim = os.path.join(pathplotcnfg, strgpdfn, 'anim')
@@ -12940,7 +13078,8 @@ def proc_anim(strgcnfg, pathbase=None):
             pathanimextn = pathanim if pathrela == '.' else os.path.join(pathanim, pathrela)
             make_directory(pathanimextn)
             namegiff = os.path.join(pathanimextn, name + '.gif')
-            if os.path.exists(namegiff):
+            if os.path.exists(namegiff) and os.path.getmtime(namegiff) >= max(
+                    os.path.getmtime(frame_path) for _, frame_path in listfram):
                 continue
             listimag = []
             for _, pathframtemp in sorted(listfram):
@@ -14068,16 +14207,18 @@ def plot_finl(gdat=None, gdatprio=None, strgcnfg=None, strgpdfn='post', gdatsimu
         numbtimemcmc = 20
         binstimemcmc = np.linspace(0., gdat.numbswep, numbtimemcmc)
         numbtick = 2
-        sizefigrydat = 4. * gdat.numbproptype
+        sizefigrydat = 1.8 * gdat.numbproptype
         figr, axgr = plt.subplots(gdat.numbproptype, 1, figsize=(12., sizefigrydat), sharex='all')
         if gdat.numbproptype == 1:
             axgr = [axgr]
         for n, axis in enumerate(axgr):
-            axis.hist(listindxsamptotlproptotl[n], bins=binstimemcmc, histtype='step', color='k', label='total')
-            axis.hist(listindxsamptotlpropaccp[n], bins=binstimemcmc, histtype='step', color='tab:green', label='accepted')
+            axis.hist(listindxsamptotlproptotl[n], bins=binstimemcmc, histtype='step', color='k', label='Attempted', linewidth=1.5)
+            axis.hist(listindxsamptotlpropaccp[n], bins=binstimemcmc, histtype='step', color='tab:green', label='Accepted', linewidth=1.5)
             axis.set_ylabel(gdat.lablproptype[n])
+            if n == 0:
+                axis.legend(loc='upper right', framealpha=1., fancybox=True)
             if n == gdat.numbproptype - 1:
-                axis.set_xlabel('$i_{samp}$')
+                axis.set_xlabel('Sweep index across chains')
         plt.tight_layout()
         path = pathdiag + 'accpratiproptype.%s' % gdat.typefileplot
         print('Writing to %s...' % path)
@@ -14242,22 +14383,14 @@ def plot_finl(gdat=None, gdatprio=None, strgcnfg=None, strgpdfn='post', gdatsimu
             labltemp = r'\ln P(M)'
         if strgpdfntemp == 'lliktotl':
             labltemp = r'\ln P(D|M)'
+        if strgpdfntemp == 'lpostotl':
+            labltemp = r'\ln P(M|D)'
         labl = r'$%s$' % labltemp
 
         path = getattr(gdat, 'path' + strgpdfn + 'finl') + strgpdfntemp
         
         varb = getattr(gdat, 'list' + strgpdfn + strgpdfntemp)
-        _PCATMCMCCompat.plot_hist(path, varb, labl)
-        listvarbdraw = []
-        listlabldraw = []
-        listcolrdraw = []
-        if gdat.typedata == 'simu':
-            listvarbdraw += [getattr(gdat.true, strgpdfntemp)]
-            listlabldraw += ['True model']
-            listcolrdraw += [gdat.refr.colr]
-        
-        _PCATMCMCCompat.plot_trac(path, getattr(gdat, 'list' + strgpdfn + strgpdfntemp), labl, \
-                                listvarbdraw=listvarbdraw, listlabldraw=listlabldraw, listcolrdraw=listcolrdraw)
+        _PCATMCMCCompat.plot_hist(path + '_hist', varb, labl)
     
     # plot resident memory
     figr, axis = plt.subplots(figsize=(2 * gdat.plotsize, gdat.plotsize))
@@ -14265,9 +14398,12 @@ def plot_finl(gdat=None, gdatprio=None, strgcnfg=None, strgpdfn='post', gdatsimu
         gdat.numbproc, gdat.numbswep
     )
     memory_by_sweep = np.mean(memory_by_chain, axis=0)
-    axis.plot(gdat.indxswep, memory_by_sweep / float(2**30))
-    axis.set_ylabel(r'$M$ [GB]')
-    axis.set_xlabel(r'$i_{samp}$')
+    if np.any(np.isfinite(memory_by_sweep) & (memory_by_sweep > 0.)):
+        axis.plot(gdat.indxswep, memory_by_sweep / float(2**30))
+    else:
+        axis.text(0.5, 0.5, 'Memory measurements unavailable', ha='center', va='center', transform=axis.transAxes)
+    axis.set_ylabel('Resident memory [GiB]')
+    axis.set_xlabel('Sweep index')
     plt.tight_layout()
     path = pathdiag + 'memoresi.%s' % gdat.typefileplot
     print('Writing to %s...' % path)
@@ -15004,6 +15140,13 @@ def plot_gene(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgydat, strgxdat, 
     
     if ydattype != 'totl':
         strgydat += ydattype
+
+    if strgxdat in ('bctrxpos', 'bctrypos'):
+        from matplotlib.ticker import FuncFormatter, MaxNLocator
+
+        angle_factor = getattr(gdat, 'anglfact', 1.)
+        axis.xaxis.set_major_locator(MaxNLocator(nbins=5))
+        axis.xaxis.set_major_formatter(FuncFormatter(lambda value, position: '%.2g' % (value * angle_factor)))
     
     #print('Legend failed when')
     #print('strgstat')
@@ -15590,8 +15733,12 @@ def plot_mosa(gdat, strgpdfn):
                         plt.figtext(0.5, 0.93, gdat.strgener[i], ha='center', va='center')
                     axiscomm = figr.add_axes([0.92, 0.1, 0.02, 0.8])
                     cbar = figr.colorbar(imag, cax=axiscomm)
-                    cbar.set_ticks(gdat.valutickmajrpara.cntpdata)
-                    cbar.set_ticklabels(gdat.labltickmajrpara.cntpdata)
+                    valutickmajr = getattr(getattr(gdat, 'valutickmajrpara', None), 'cntpdata', None)
+                    labltickmajr = getattr(getattr(gdat, 'labltickmajrpara', None), 'cntpdata', None)
+                    if valutickmajr is not None:
+                        cbar.set_ticks(valutickmajr)
+                    if labltickmajr is not None and valutickmajr is not None:
+                        cbar.set_ticklabels(labltickmajr)
                     plt.subplots_adjust()
                     #plt.subplots_adjust(left=0.1, top=.91, hspace=0.03, wspace=0.1, bottom=0.09)
                     if l == 1:
@@ -16062,7 +16209,8 @@ def plot_defl(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, \
         defl = np.stack((deflsing, np.zeros_like(deflsing)), axis=2)
 
     figr, axis, path = init_figr(gdat, gdatmodi, strgpdfn, strgvarb, strgstat, strgmodl, indxenerplot, indxdqltplot, indxpoplplot)
-    make_legdmaps(gdat, strgstat, strgmodl, axis)
+    if gdat.boolplotelem:
+        make_legdmaps(gdat, strgstat, strgmodl, axis)
     draw_frambndr(gdat, axis)
   
     deflxpos = defl[:, :, 0]
@@ -16081,9 +16229,13 @@ def plot_genemaps(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgvarb, indxen
                                                                 booltdim=False, indxpoplplot=-1, strgmome='pmea'):
     
     gmod = getattr(gdat, strgmodl)
+    strgmome = _retr_count_map_summary(strgstat, strgvarb, strgmome)
+    if strgmodl == 'fitt' and strgstat == 'pdfn' and strgvarb in ('cntpmodl', 'cntpresi'):
+        if not hasattr(gdat, 'medi' + strgpdfn + strgvarb):
+            _set_posterior_median_count_maps(gdat, strgpdfn)
     
     if strgcbar is None:
-        strgcbar = strgvarb
+        strgcbar = 'cntpdata' if strgvarb == 'cntpmodl' else strgvarb
   
     # construct the string for the map
     if strgvarb == 'cntpdata':
@@ -16096,13 +16248,19 @@ def plot_genemaps(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgvarb, indxen
         strgplot = strgtemp + strgvarb
     
     try:
-        maps = retr_fromgdat(gdat, gdatmodi, strgstat, strgmodl, strgvarb, strgpdfn)
+        maps = retr_fromgdat(gdat, gdatmodi, strgstat, strgmodl, strgvarb, strgpdfn, strgmome=strgmome)
     except AttributeError as excp:
         print('Warning: skipping %s map due to unavailable model product: %s' % (strgvarb, str(excp)))
         return
     maps = np.asarray(maps)
 
     figr, axis, path = init_figr(gdat, gdatmodi, strgpdfn, strgplot, strgstat, strgmodl, indxenerplot, indxdqltplot, indxpoplplot)
+
+    if strgstat == 'this' and gdatmodi is not None and hasattr(gdatmodi, 'cntrswep'):
+        from .plotting import animation_phase_label
+
+        axis.set_title(animation_phase_label(dict(cntrswep=gdatmodi.cntrswep,
+                                                  boolburn=gdatmodi.cntrswep < gdat.numbburn)))
 
     if strgstat == 'this' and strgvarb == 'conv' and maps.size > 0 and np.all(np.abs(maps) == 0.):
         def _retr_defl_map(name):
@@ -16144,10 +16302,11 @@ def plot_genemaps(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgvarb, indxen
     imag = retr_imag(gdat, axis, maps, strgstat, strgmodl, strgcbar, indxenerplot, indxdqltplot, booltdim=booltdim)
     
     # make a color bar
-    make_cbar(gdat, axis, imag, strgvarb)
+    make_cbar(gdat, axis, imag, strgcbar)
     
     # make legend
-    make_legdmaps(gdat, strgstat, strgmodl, axis)
+    if gdat.boolplotelem:
+        make_legdmaps(gdat, strgstat, strgmodl, axis)
     
     # superimpose the markers
     if gdat.boolplotelem:
@@ -16380,6 +16539,10 @@ def init( \
         raise TypeError('dictglob must be a dictionary of initialization overrides.')
     for attr, valu in gdat.dictglob.items():
         setattr(gdat, attr, valu)
+    gdat.boolvaridatauser = (
+        getattr(gdat, 'boolvaridatauser', False)
+        or gdat.dictglob.get('varidata') is not None
+    )
 
     # Fill in the core runtime defaults before any model-setup helper accesses
     # them. Lightweight demo runs and compatibility wrappers rely on these
@@ -17701,11 +17864,9 @@ def init( \
             pass
     
         try:
-            if not gdat.boolsqzeexpo and np.amax(gdat.cntpdata) < 1.:
-                raise Exception('Data counts per pixel is less than 1.')
-            
-            # check the data, which must be counts unless a custom likelihood interprets them
-            if getattr(gdat, 'retr_llik', None) is None:
+            if gdat.liketype == 'pois' and getattr(gdat, 'retr_llik', None) is None:
+                if not gdat.boolsqzeexpo and np.amax(gdat.cntpdata) < 1.:
+                    raise Exception('Data counts per pixel is less than 1.')
                 if (np.fabs(gdat.cntpdata - np.round(gdat.cntpdata)) > 1e-3).any():
                     raise Exception('Data are not integer counts.')
                 if np.amin(gdat.cntpdata) < 0.:
@@ -18734,6 +18895,10 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
             show_paragenrscalfull(gdat, gdatmodi)
         proc_samp(gdat, gdatmodi, 'this', 'fitt')
         
+        if 'logprob' not in gdat.liststrgvarbarryswep:
+            gdat.liststrgvarbarryswep.append('logprob')
+        gdatmodi.this.logprob = np.array([gdatmodi.this.lliktotl, gdatmodi.this.lpritotl,
+                                        gdatmodi.this.lliktotl + gdatmodi.this.lpritotl], dtype=float).reshape(3)
         gdat.liststrgvarbarrysamp = []
         gdat.liststrgvarblistsamp = []
         for strg, valu in gdatmodi.this.__dict__.items():
@@ -19381,6 +19546,8 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
         stopchro(gdat, gdatmodi, 'totl')
         
         ## variables to be saved for each sweep
+        gdatmodi.this.logprob = np.array([gdatmodi.this.lliktotl, gdatmodi.this.lpritotl,
+                                        gdatmodi.this.lliktotl + gdatmodi.this.lpritotl], dtype=float).reshape(3)
         for strg in gdat.liststrgvarbarryswep:
             workdict['list' + gdat.strgpdfn + strg][gdatmodi.cntrswep, ...] = getattr(gdatmodi.this, strg)
         

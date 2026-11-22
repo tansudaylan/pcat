@@ -189,6 +189,12 @@ def test_split_and_merge_keep_unit_and_physical_parameters_consistent(tmp_path):
     )
     state = readfile(str(Path(retr_pathrun(str(tmp_path), "spmr_unit")) / "data" / "outp"
                          / "spmr_unit" / "gdatfinlpost"))
+    history = np.asarray(state.listpostlogprob).reshape(-1, state.numbproc, 3)
+    assert history.shape == (state.numbswep, state.numbproc, 3)
+    np.testing.assert_allclose(history[..., 2], history[..., 0] + history[..., 1])
+    saved_history = history[state.indxswepsave].reshape(-1, 3)
+    for column, name in enumerate(('lliktotl', 'lpritotl', 'lpostotl')):
+        np.testing.assert_allclose(saved_history[:, column], np.asarray(getattr(state, 'listpost' + name)).ravel())
     moves = np.asarray(state.listpostindxproptype).ravel()
     accepted = np.asarray(state.listpostboolpropaccp).ravel().astype(bool)
     evaluated = np.asarray(state.listpostboolpropfilt).ravel().astype(bool)

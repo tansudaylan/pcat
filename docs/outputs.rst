@@ -80,6 +80,33 @@ With ``boolmakeanimprop=True``, ``post/fram`` also contains one
 including rejected candidates. Candidate frames are not posterior samples.
 Empty optional directories are removed at successful completion.
 
+Final model and residual maps
+----------------------------
+
+PCAT's final ``pdfncntpmodl`` map shows the pixelwise median of the retained
+model images. Its ``pdfncntpresi`` map shows observed data minus that median
+model. These summaries preserve every energy, spatial-pixel, and data-quality
+channel and do not depend on the PSF family, likelihood, or target.
+Final aggregation includes saved model and residual arrays among the summary
+channels. Direct map plotting also reconstructs missing median maps from
+retained model images in older cached states. Runs without retained model
+images cannot reconstruct these products.
+
+``post/finl/mcmc_log_probabilities.png`` (or ``.pdf``) plots log likelihood,
+log prior, and unnormalized log posterior against MCMC sweep index. Each chain
+has its own curve, and a vertical dashed line marks ``numbburn`` in every
+panel. New runs store these three values at every sweep, including burn-in,
+in ``listpostlogprob`` with columns likelihood, prior, and posterior.
+The posterior column is the untempered sum of log likelihood and log prior.
+Older runs with recorded animation snapshots use those sparse chain-1 states
+and label the figure accordingly. No missing burn-in history is invented.
+Probability histograms use separate ``*_hist`` filenames.
+
+Sampler-frame residual animations continue to show data minus each frame's
+model. They show chain evolution, while the final residual map summarizes
+the retained samples. Use ``proc_anim(strgcnfg, pathbase=project_root)`` to
+assemble GIFs from a run's saved frames without rerunning sampling.
+
 Condensed catalogs and association
 ----------------------------------
 
@@ -167,6 +194,12 @@ and project root to assemble them again.
     from pcat.main import proc_anim
 
     proc_anim(configuration["strgcnfg"], pathbase=configuration["pathbase"])
+
+When ``listanimstate`` snapshots were recorded, pass ``replot=True`` to redraw
+the data, model, residual, likelihood, count-scatter, and catalog-histogram
+frames before assembling GIFs. Replay uses the recorded models and catalogs
+without advancing the sampler. Catalog overlays are omitted during replay.
+Existing GIFs are rebuilt whenever their source frames are newer.
 
 Reproducibility checklist
 -------------------------

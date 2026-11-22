@@ -3,8 +3,108 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pcat.main import pdfn_gaus, retr_gradmaps, retr_llik_bind, retr_llik_eval, retr_lpostotl, retr_lprielem
+import pcat.main as pcat_main
+from pcat.main import (
+    _retr_count_map_summary, _set_posterior_median_count_maps, pdfn_gaus, proc_cntpdata,
+    retr_gradmaps, retr_llik_bind, retr_llik_eval, retr_lpostotl, retr_lprielem,
+)
 from pcat.likelihood import poisson_log_likelihood
+
+
+def _count_processing_state(varidata, *, variance_supplied):
+    return SimpleNamespace(
+        typedata='simu',
+        liketype='gaus',
+        cntpdata=np.array([[[5.0], [9.0]]]),
+        varidata=varidata,
+        boolvaridatauser=variance_supplied,
+        typeverb=0,
+        numbener=1,
+        numbpixl=2,
+        numbdqlt=1,
+        indxdqlt=np.array([0]),
+        indxener=np.array([0]),
+        blimpara=SimpleNamespace(cntpdata=np.array([0.0, 5.0, 10.0])),
+        liststrgmodl=[],
+        typepixl='heal',
+    )
+
+
+def _patch_count_processing(monkeypatch):
+    monkeypatch.setattr(pcat_main, 'retr_spatmean', lambda *args, **kwargs: (0.0, 0.0))
+    monkeypatch.setattr(pcat_main, 'setp_varb', lambda *args, **kwargs: None)
+
+
+def test_proc_cntpdata_preserves_user_variance_for_native_gaussian_likelihood(monkeypatch):
+    _patch_count_processing(monkeypatch)
+    variance = np.array([[[4.0], [16.0]]])
+    gdat = _count_processing_state(variance.copy(), variance_supplied=True)
+
+    proc_cntpdata(gdat)
+    actual = retr_llik_bind(gdat, 'fitt', np.array([[[3.0], [5.0]]]))
+
+    np.testing.assert_array_equal(gdat.varidata, variance)
+    np.testing.assert_allclose(actual, np.array([[[-0.5], [-0.5]]]))
+
+
+def test_proc_cntpdata_keeps_default_variance_when_not_supplied(monkeypatch):
+    _patch_count_processing(monkeypatch)
+    gdat = _count_processing_state(np.ones((1, 2, 1)), variance_supplied=False)
+
+    proc_cntpdata(gdat)
+
+    np.testing.assert_array_equal(gdat.varidata, np.array([[[5.0], [9.0]]]))
+
+
+@pytest.mark.parametrize('distribution', ['post', 'prio'])
+def test_posterior_count_maps_use_pixelwise_median_model_and_residual(distribution):
+    data = np.array([[[10.0], [20.0]]])
+    models = np.array([
+        [[[0.0], [2.0]]],
+        [[[1.0], [3.0]]],
+        [[[9.0], [15.0]]],
+    ])
+    state = SimpleNamespace(cntpdata=data)
+    setattr(state, 'list' + distribution + 'cntpmodl', models)
+
+    _set_posterior_median_count_maps(state, distribution)
+
+    np.testing.assert_array_equal(getattr(state, 'medi' + distribution + 'cntpmodl'), np.array([[[1.0], [3.0]]]))
+    np.testing.assert_array_equal(getattr(state, 'medi' + distribution + 'cntpresi'), np.array([[[9.0], [17.0]]]))
+    assert _retr_count_map_summary('pdfn', 'cntpmodl', 'pmea') == 'medi'
+    assert _retr_count_map_summary('pdfn', 'cntpresi', 'pmea') == 'medi'
+    assert _retr_count_map_summary('this', 'cntpresi', 'pmea') == 'pmea'
+
+
+@pytest.mark.parametrize('shape', [(1, 7, 1), (2, 6, 3)])
+@pytest.mark.parametrize('distribution', ['post', 'prio'])
+def test_count_map_summaries_include_every_saved_channel(shape, distribution):
+    data = np.arange(np.prod(shape), dtype=float).reshape(shape)
+    models = np.stack([data + offset for offset in (0., 2., 19.)])
+    state = SimpleNamespace(cntpdata=data)
+    setattr(state, 'list' + distribution + 'cntpmodl', models)
+    setattr(state, 'list' + distribution + 'cntpresi', data - models)
+    channels = pcat_main._retr_posterior_summary_channels(state, SimpleNamespace(), distribution)
+
+    assert channels == ['cntpmodl', 'cntpresi']
+    _set_posterior_median_count_maps(state, distribution)
+    np.testing.assert_array_equal(getattr(state, 'medi' + distribution + 'cntpmodl'), data + 2.)
+    np.testing.assert_array_equal(getattr(state, 'medi' + distribution + 'cntpresi'), np.full(shape, -2.))
+
+
+@pytest.mark.parametrize("variance", [
+    np.array([[[4.0]]]),
+    np.array([[[0.0], [16.0]]]),
+    np.array([[[np.nan], [16.0]]]),
+    np.array([[[4.0 + 1.0j], [16.0 + 0.0j]]]),
+    np.ma.array([[[4.0], [16.0]]], mask=[[[True], [False]]]),
+])
+def test_proc_cntpdata_rejects_invalid_user_variance(monkeypatch, variance):
+    _patch_count_processing(monkeypatch)
+    gdat = _count_processing_state(variance, variance_supplied=True)
+
+    with pytest.raises(ValueError, match='varidata'):
+        proc_cntpdata(gdat)
 
 
 def test_pdfn_gaus_is_finite_at_mean():

@@ -11,6 +11,43 @@ def test_posterior_grid_is_owned_by_pcat():
     assert not hasattr(tdpy, "plot_grid")
 
 
+def test_plot_grid_masks_missing_features_per_panel(tmp_path):
+    import matplotlib.pyplot as plt
+
+    samples = np.array([[1, 2, np.nan], [2, np.nan, np.nan], [np.nan, 3, np.nan]])
+    original = samples.copy()
+    figure = plot_grid(tmp_path / "catalog", "missing", samples, ("a", "b", "missing"),
+        allow_missing=True, return_figure=True, fontsize=11, point_alpha=1, point_size=10)
+    np.testing.assert_array_equal(samples, original)
+    assert len(figure.axes[3].collections[0].get_offsets()) == 1
+    assert figure.axes[3].collections[0].get_alpha() == 1
+    assert figure.axes[6].xaxis.label.get_fontsize() == 11
+    assert any(text.get_text() == "No measurements" for text in figure.axes[8].texts)
+    plt.close(figure)
+
+
+def test_plot_grid_labels_categorical_axes(tmp_path):
+    import matplotlib.pyplot as plt
+
+    figure = plot_grid(tmp_path / "catalog", "categories", np.array([[18, 0], [19, 1], [20, 1]]),
+        ("magnitude", "method"), categorical_labels={1: ["Imaging", "Transit"]},
+        scientific_ticks=True, max_ticks=2, return_figure=True)
+    assert [tick.get_text() for tick in figure.axes[2].get_yticklabels()] == ["Imaging", "Transit"]
+    assert [tick.get_text() for tick in figure.axes[3].get_xticklabels()] == ["Imaging", "Transit"]
+    plt.close(figure)
+
+
+def test_plot_grid_log_axes_keep_physical_values(tmp_path):
+    import matplotlib.pyplot as plt
+    samples = np.array([[.01, 17], [.1, 18], [1, 19]])
+    figure = plot_grid(tmp_path / "axes", "physical", samples, ("a [AU]", "magnitude"),
+        scalpara=("log", "linear"), return_figure=True)
+    assert figure.axes[0].get_xscale() == "log"
+    assert figure.axes[2].get_xscale() == "log"
+    np.testing.assert_array_equal(figure.axes[2].collections[0].get_offsets(), samples)
+    plt.close(figure)
+
+
 def test_plot_grid_writes_one_and_three_parameter_pdfs(tmp_path):
     random = np.random.default_rng(123)
     one_path = plot_grid(

@@ -20,6 +20,89 @@ from pcat.main import (
 pcat_main = importlib.import_module("pcat.main")
 
 
+def test_mcmc_probability_traces_preserve_chains_and_mark_burn_in(tmp_path, monkeypatch):
+    history = np.arange(36., dtype=float).reshape(6, 2, 3)
+    state = SimpleNamespace(listpostlogprob=history.reshape(12, 3), numbproc=2,
+                            numbburn=2, pathpostfinl=str(tmp_path), typefileplot='png')
+    captured = {}
+
+    def capture(figure, path, **kwargs):
+        captured['figure'] = figure
+        return path
+
+    monkeypatch.setattr(pcat_main.tdpy, 'save_figure', capture)
+    pcat_main._plot_mcmc_log_probabilities(state, 'post')
+    figure = captured['figure']
+    try:
+        assert len(figure.axes) == 3
+        for column, axis in enumerate(figure.axes):
+            np.testing.assert_array_equal(axis.lines[0].get_xdata(), np.arange(6))
+            np.testing.assert_array_equal(axis.lines[1].get_ydata(), history[:, 1, column])
+            boundary = axis.lines[-1]
+            assert boundary.get_linestyle() == '--'
+            np.testing.assert_array_equal(boundary.get_xdata(), [2, 2])
+    finally:
+        pcat_main.plt.close(figure)
+
+
+@pytest.mark.parametrize('scale, tick, expected', [('asnh', np.arcsinh(100.), 100.), ('logt', 2., 100.)])
+def test_map_colorbar_labels_native_values(scale, tick, expected):
+    figure, axis = pcat_main.plt.subplots()
+    try:
+        image = axis.imshow(np.array([[0., 1.], [2., 3.]]))
+        state = SimpleNamespace(scalpara=SimpleNamespace(cntpdata=scale))
+        colorbar = pcat_main.make_cbar(state, axis, image, 'cntpdata')
+        assert float(colorbar.formatter(tick)) == pytest.approx(expected)
+        assert 'native units' in colorbar.ax.get_ylabel()
+    finally:
+        pcat_main.plt.close(figure)
+
+
+def test_native_angular_parameter_labels_use_radians():
+    model = SimpleNamespace(namepara=SimpleNamespace(genr=['xpospop00000']),
+                            labltotlpara=SimpleNamespace(xpospop00000='Position [arcsec]'))
+    assert pcat_main._retr_parameter_label(model, 0) == 'Position [rad]'
+
+
+def test_final_likelihood_map_uses_saved_samples_instead_of_zeros():
+    samples = -np.arange(24., dtype=float).reshape(4, 2, 3, 1)
+    state = SimpleNamespace(cntpdata=np.ones((2, 3, 1)), listpostllik=samples)
+    actual = retr_fromgdat(state, None, 'pdfn', 'fitt', 'llik', 'post')
+    np.testing.assert_array_equal(actual, samples.mean(axis=0))
+    del state.listpostllik
+    with pytest.raises(AttributeError, match='llik'):
+        retr_fromgdat(state, None, 'pdfn', 'fitt', 'llik', 'post')
+
+
+def test_saved_frame_replay_preserves_models_and_catalog_histograms(monkeypatch):
+    model = np.arange(6.).reshape(1, 6, 1)
+    snapshots = SimpleNamespace(listanimstate=[
+        dict(cntrswep=sweep, boolburn=sweep == 0, cntpmodl=model + sweep,
+             dictelem=[{'xpos': np.array([0.2, 0.8])}]) for sweep in (0, 5)
+    ])
+    state = SimpleNamespace(boolplotelem=True, numbener=1, numbpixl=6,
+                            indxener=[0], indxdqlt=[0],
+                            fitt=SimpleNamespace(namepara=SimpleNamespace(genrelem=[['xpos']]),
+                                                 labltotlpara=SimpleNamespace()),
+                            blimpara=SimpleNamespace(xpos=np.array([0., 0.5, 1.])))
+    maps, histograms = [], []
+    monkeypatch.setattr(pcat_main, 'retr_llik_bind', lambda context, name, values: -values)
+    monkeypatch.setattr(pcat_main, 'plot_scatcntp', lambda *args, **kwargs: None)
+    monkeypatch.setattr(pcat_main, 'plot_genemaps',
+                        lambda context, worker, *args, **kwargs: maps.append(worker.this.cntpmodl.copy()))
+    monkeypatch.setattr(pcat_main, 'plot_gene',
+                        lambda context, worker, *args, **kwargs: histograms.append(worker.this.histxpospop0.copy()))
+
+    pcat_main._replot_animation_frames(state, snapshots, 'post')
+
+    assert len(maps) == 8 and len(histograms) == 2
+    np.testing.assert_array_equal(maps[0], model)
+    np.testing.assert_array_equal(maps[-1], model + 5)
+    np.testing.assert_array_equal(histograms[0], [1, 1])
+    np.testing.assert_array_equal(snapshots.listanimstate[0]['cntpmodl'], model)
+    assert state.boolplotelem and not hasattr(state.fitt, 'this')
+
+
 def test_condensed_catalog_clusters_persistent_sources():
     element_names = ["xpos", "ypos", "flux"]
     posterior_catalogs = [
@@ -197,6 +280,41 @@ def test_generic_map_skips_missing_optional_posterior_product(capsys, monkeypatc
     assert "skipping cntpresi map" in capsys.readouterr().out
 
 
+def test_final_count_maps_request_posterior_median(monkeypatch):
+    requested = {}
+
+    def record_moment(*args, **kwargs):
+        requested["moment"] = kwargs["strgmome"]
+        raise RuntimeError("stop after checking map summary")
+
+    monkeypatch.setattr(pcat_main, "retr_fromgdat", record_moment)
+    gdat = SimpleNamespace(fitt=SimpleNamespace())
+
+    with pytest.raises(RuntimeError, match="stop after checking"):
+        plot_genemaps(gdat, None, "pdfn", "fitt", "post", "cntpresi")
+
+    assert requested["moment"] == "medi"
+
+
+@pytest.mark.parametrize('distribution', ['post', 'prio'])
+@pytest.mark.parametrize('variable', ['cntpmodl', 'cntpresi'])
+def test_final_map_reconstructs_missing_cached_medians(monkeypatch, distribution, variable):
+    data = np.arange(12., dtype=float).reshape(2, 3, 2)
+    state = SimpleNamespace(fitt=SimpleNamespace(), cntpdata=data)
+    setattr(state, 'list' + distribution + 'cntpmodl', np.stack([data, data + 2., data + 19.]))
+    original = pcat_main.retr_fromgdat
+
+    def check_retrieval(*args, **kwargs):
+        values = original(*args, **kwargs)
+        expected = data + 2. if variable == 'cntpmodl' else np.full(data.shape, -2.)
+        np.testing.assert_array_equal(values, expected)
+        raise RuntimeError('verified cached median retrieval')
+
+    monkeypatch.setattr(pcat_main, 'retr_fromgdat', check_retrieval)
+    with pytest.raises(RuntimeError, match='verified cached median retrieval'):
+        plot_genemaps(state, None, 'pdfn', 'fitt', distribution, variable)
+
+
 def test_show_paragenrscalfull_accepts_empty_element_indices(capsys, monkeypatch):
     monkeypatch.setenv("TDPY_VERBOSITY", "1")
     model_state = SimpleNamespace(
@@ -276,6 +394,17 @@ def test_proc_anim_preserves_numeric_sweep_order(tmp_path, monkeypatch):
         assert animation.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
         animation.seek(1)
         assert animation.convert("RGB").getpixel((0, 0)) == (0, 0, 255)
+
+    import os
+
+    updated = frame_path / 'sample_swep000000010.png'
+    Image.new('RGB', (2, 2), 'green').save(updated)
+    newer = animation_path.stat().st_mtime + 2.
+    os.utime(updated, (newer, newer))
+    pcat_main.proc_anim('demo', pathbase=tmp_path)
+    with Image.open(animation_path) as animation:
+        animation.seek(1)
+        assert animation.convert('RGB').getpixel((0, 0)) == (0, 128, 0)
 
 
 def test_proc_anim_separates_posterior_states_from_all_proposals(tmp_path, monkeypatch):

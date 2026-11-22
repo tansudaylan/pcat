@@ -111,6 +111,11 @@ size and source parameters jointly. This supports crowded-field and
 photon-count analyses in which detections, memberships, and blends are
 uncertain.
 
+For a Gaussian image likelihood, callers may supply ``varidata`` with the same
+shape as the processed data. PCAT validates that the variance map is real,
+finite, positive, and unmasked, then uses it in the native Gaussian likelihood.
+When no map is supplied, the existing data-derived default is retained.
+
 For deterministic Gaussian-PSF image formation outside the sampler,
 :func:`pcat.image.forward_model_image` convolves a two-dimensional scene,
 normalizes the kernel, and adds a uniform background. It returns the intrinsic

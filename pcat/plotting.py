@@ -849,9 +849,10 @@ def plot_grid(
     typefileplot="pdf",
     typeplotback=None,
     return_figure=False,
+    allow_missing=False,
     **kwargs,
 ):
-    """Plot posterior projections, optionally returning the live figure after saving."""
+    """Plot projections, optionally retaining missing features with per-panel masks."""
     background, foreground = plot_background_colors(typeplotback)
     samples = np.asarray(listpara)
     if samples.size == 0:
@@ -861,6 +862,14 @@ def plot_grid(
     elif samples.ndim > 2:
         samples = samples.reshape(samples.shape[0], -1)
     parameter_count = samples.shape[1]
+    font_size = kwargs.get("fontsize", 8)
+    point_size = kwargs.get("point_size", 1.0)
+    point_alpha = kwargs.get("point_alpha", 0.12)
+    categorical_labels = kwargs.get("categorical_labels", {})
+    scales = list(scalpara) if scalpara is not None else ["linear"]*parameter_count
+    scales = ["log" if scale in ("log", "logt") else "linear" if scale in ("linear", "self", None) else scale for scale in scales]
+    if len(scales) != parameter_count or any(scale not in ("linear", "log") for scale in scales):
+        raise ValueError("scalpara must provide a linear or log scale for every feature.")
     if parameter_count == 0:
         raise ValueError("listpara must contain at least one parameter")
     labels = list(listlablparatotl) if listlablparatotl is not None else []
@@ -891,13 +900,28 @@ def plot_grid(
                 axis.axis("off")
                 continue
             if row == column:
-                axis.hist(
-                    samples[:, column],
-                    bins=30,
-                    histtype="step",
-                    color=foreground,
-                    linewidth=1.2,
-                )
+                values = samples[:, column]
+                if allow_missing:
+                    values = values[np.isfinite(values)]
+                if scales[column] == "log":
+                    values = values[values > 0]
+                bins = np.arange(len(categorical_labels[column])+1)-0.5 if column in categorical_labels else 30
+                if scales[column] == "log" and len(values):
+                    lower, upper = np.log10(values.min()), np.log10(values.max())
+                    if lower == upper:
+                        lower, upper = lower-.01, upper+.01
+                    bins = np.logspace(lower, upper, 31)
+                if len(values):
+                    axis.hist(
+                        values,
+                        bins=bins,
+                        histtype="step",
+                        color=foreground,
+                        linewidth=1.2,
+                    )
+                else:
+                    axis.text(0.5, 0.5, "No measurements", ha="center", va="center",
+                        transform=axis.transAxes, color=foreground, fontsize=font_size)
                 if truth is not None and column < truth.size and np.isfinite(truth[column]):
                     axis.axvline(truth[column], color="#007360", linewidth=1.3)
                 for draw in draws:
@@ -909,14 +933,21 @@ def plot_grid(
                             linestyle="--",
                         )
             else:
+                selected = np.ones(samples.shape[0], dtype=bool)
+                if allow_missing:
+                    selected = np.isfinite(samples[:, column]) & np.isfinite(samples[:, row])
+                if scales[column] == "log":
+                    selected &= samples[:, column] > 0
+                if scales[row] == "log":
+                    selected &= samples[:, row] > 0
                 axis.scatter(
-                    samples[:, column],
-                    samples[:, row],
-                    s=1.0,
-                    alpha=0.12,
+                    samples[selected, column],
+                    samples[selected, row],
+                    s=point_size,
+                    alpha=point_alpha,
                     color=foreground,
                     edgecolors="none",
-                    rasterized=True,
+                    rasterized=kwargs.get("rasterized", True),
                 )
                 if (
                     truth is not None
@@ -943,16 +974,35 @@ def plot_grid(
                             linewidths=1.0,
                             zorder=3,
                         )
-            axis.tick_params(labelsize=8, colors=foreground)
+            axis.tick_params(labelsize=font_size, colors=foreground)
+            if kwargs.get("max_ticks"):
+                from matplotlib.ticker import MaxNLocator
+                axis.xaxis.set_major_locator(MaxNLocator(kwargs["max_ticks"]))
+                axis.yaxis.set_major_locator(MaxNLocator(kwargs["max_ticks"]))
+            if kwargs.get("scientific_ticks"):
+                axis.ticklabel_format(style="sci", scilimits=(-3, 3), useMathText=True)
+            if column in categorical_labels:
+                axis.set_xticks(np.arange(len(categorical_labels[column])), categorical_labels[column])
+                axis.set_xlim(-0.5, len(categorical_labels[column])-0.5)
+                axis.tick_params(axis="x", labelrotation=40)
+            if row in categorical_labels and row != column:
+                axis.set_yticks(np.arange(len(categorical_labels[row])), categorical_labels[row])
+                axis.set_ylim(-0.5, len(categorical_labels[row])-0.5)
+            if scales[column] == "log":
+                axis.set_xscale("log")
+            if row != column and scales[row] == "log":
+                axis.set_yscale("log")
             axis.spines[["top", "right"]].set_visible(False)
             if row == parameter_count - 1:
-                axis.set_xlabel(labels[column], fontsize=8)
+                axis.set_xlabel(labels[column], fontsize=font_size)
             else:
                 axis.tick_params(labelbottom=False)
+                axis.xaxis.get_offset_text().set_visible(False)
             if column == 0 and row > 0:
-                axis.set_ylabel(labels[row], fontsize=8)
+                axis.set_ylabel(labels[row], fontsize=font_size)
             elif column > 0:
                 axis.tick_params(labelleft=False)
+                axis.yaxis.get_offset_text().set_visible(False)
     figure.subplots_adjust(
         left=0.10,
         right=0.99,
