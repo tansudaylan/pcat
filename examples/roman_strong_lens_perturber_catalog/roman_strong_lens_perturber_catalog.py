@@ -4,9 +4,13 @@
 from tdpy.verbosity import print
 
 import argparse
-import shutil
+import json
+import os
 from tdpy.cli import add_plot_arguments
+from tdpy.paths import utc_microsecond_timestamp
+from tdpy.serialization import file_sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -29,19 +33,21 @@ def render_posterior_lens_frames(smoke: bool = False) -> list[Path]:
     """Plot replicated Roman images, with sky background and noise, from a prior draw to posterior samples."""
     output_root = Path(__file__).resolve().parent
     config = RomanLensConfig()
+    run_tag = utc_microsecond_timestamp()
+    run_root = output_root / 'data' / f'pcat_roman_wfi_lens_run_{run_tag}'
+    manifest_path = output_root / 'data' / f'pcat_roman_wfi_lens_frames_{run_tag}.json'
+    if manifest_path.exists() or manifest_path.is_symlink():
+        raise FileExistsError(f'Refusing to overwrite Roman lens manifest {manifest_path}')
+    run_root.mkdir(parents=True, exist_ok=False)
     truth = np.array([0.9, 0.06, -0.04])  # [arcsec]
     source_size = 0.09  # [arcsec]
     axis_ratio = 0.8
     source_angle = 0.35  # [rad]
     expected_counts = render_lens_counts(config, truth, source_size, axis_ratio, source_angle)
     observed = np.random.default_rng(814).poisson(expected_counts)
-    cached_run = output_root / "pcat_runs" / "roman_wfi_lens_posterior"
-    if cached_run.exists():
-        print(f"Removing cached lens run {cached_run}...")
-        shutil.rmtree(cached_run)
     result = run_lens_image_pipeline(
         config, observed, source_size, axis_ratio, source_angle, truth,
-        output_root, "roman_wfi_lens_posterior", "roman_wfi_lens_posterior",
+        run_root, "pcat_roman_wfi_lens_posterior", "pcat_roman_wfi_lens_posterior",
         numbswep=600 if smoke else 6000, numbburn=200 if smoke else 2000,
         numbsamp=200 if smoke else 2000, initial_parameters=None, numbframanim=24,
     )
@@ -51,9 +57,7 @@ def render_posterior_lens_frames(smoke: bool = False) -> list[Path]:
     upper = float(np.arcsinh(np.max(observed) / stretch))
     half_width = config.number_side * config.pixel_scale / 2  # [arcsec]
     visual_root = output_root / "visuals"
-    for old_frame in visual_root.glob("roman_wfi_lensed_posterior_swep*.png"):
-        print(f"Removing previous frame {old_frame}...")
-        old_frame.unlink()
+    visual_root.mkdir(parents=True, exist_ok=True)
     paths = []
     snapshots = animation_states(result.posterior)
     phase_labels = animation_phase_labels(snapshots)
@@ -69,11 +73,26 @@ def render_posterior_lens_frames(smoke: bool = False) -> list[Path]:
         axis.set(xlabel="Field offset 1 [arcsec]", ylabel="Field offset 2 [arcsec]")
         axis.set_title(phase_label, loc="left", fontfamily="monospace")
         axis.grid(False)
-        path = visual_root / f"roman_wfi_lensed_posterior_swep{snapshot['cntrswep']:09d}.png"
+        path = visual_root / f"roman_wfi_lensed_posterior_{run_tag}_swep{snapshot['cntrswep']:09d}.png"
+        from pcat.paths import prefix_visual_filename
+
+        path = prefix_visual_filename(path)
+        try:
+            with TemporaryDirectory(dir=visual_root) as temporary_directory:
+                temporary_path = Path(temporary_directory) / path.name
+                figure.savefig(temporary_path, dpi=200, bbox_inches="tight", facecolor="white")
+                os.link(temporary_path, path)
+        finally:
+            plt.close(figure)
         print(f"Writing to {path}...")
-        figure.savefig(path, dpi=200, bbox_inches="tight", facecolor="white")
-        plt.close(figure)
         paths.append(path)
+    if len(paths) >= 2:
+        record = {'native_frame_paths': [path.name for path in paths],
+                  'native_frame_sha256': {path.name: file_sha256(path) for path in paths}}
+        print(f'Writing to {manifest_path}...')
+        with manifest_path.open('x', encoding='utf-8') as stream:
+            json.dump(record, stream, indent=2)
+            stream.write('\n')
     return paths
 
 

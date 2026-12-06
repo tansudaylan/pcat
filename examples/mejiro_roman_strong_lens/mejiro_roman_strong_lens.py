@@ -16,17 +16,18 @@ from __future__ import annotations
 from tdpy.verbosity import print
 
 import argparse
-from datetime import datetime, timezone
 import json
-import shutil
+import os
 from pathlib import Path
-from uuid import uuid4
+from tempfile import TemporaryDirectory
 
 import matplotlib.pyplot as plt
 import numpy as np
 from tdpy.cli import add_plot_arguments
+from tdpy.paths import utc_random_run_tag
 
 from pcat.diagnostics import gelman_rubin
+from pcat.paths import prefix_visual_filename
 from pcat.main import retr_pathrun
 from pcat.mejiro_lens import (
     LABELS, SUBHALO_PARAMETER_PRIORS, labels_for_specification, render_mejiro_counts,
@@ -48,11 +49,8 @@ PSF_SCALE_MISMODELED = 1.3
 
 def sample(specification: dict, run_name: str, smoke: bool) -> object:
     """Sample one forward model of the mejiro exposure with PCAT."""
-    # PCAT reuses a finished run if its state exists, so only that state is cleared
-    cached_state = Path(retr_pathrun(EXAMPLE_PATH, run_name)) / "data" / "outp" / run_name
-    if cached_state.exists():
-        print(f"Removing cached PCAT state {cached_state}...")
-        shutil.rmtree(cached_state)
+    run_name = f"{run_name}_{utc_random_run_tag()}"
+    Path(retr_pathrun(EXAMPLE_PATH, run_name)).mkdir(parents=True, exist_ok=False)
     return run_mejiro_lens_inference(
         specification, EXAMPLE_PATH, run_name, numbproc=NUMBER_CHAINS, numbframanim=24,
         numbswep=6000 if smoke else 60000, numbburn=4000 if smoke else 40000,
@@ -62,6 +60,9 @@ def sample(specification: dict, run_name: str, smoke: bool) -> object:
 
 def run_example(smoke: bool = False, typefileplot: str = "png") -> dict:
     """Simulate the mejiro exposure, sample it with correct and mismodeled PSFs, and write figures."""
+    run_tag = utc_random_run_tag()
+    visual_directory = VISUAL_PATH / f"mejiro_roman_lens_{run_tag}"
+    visual_directory.mkdir(parents=True, exist_ok=False)
     specification = simulate_mejiro_exposure()
     posterior = sample(specification, RUN_NAME, smoke)
     mismodeled = dict(specification, psf_fwhm=PSF_SCALE_MISMODELED * specification["psf_fwhm"])  # [arcsec]
@@ -71,12 +72,13 @@ def run_example(smoke: bool = False, typefileplot: str = "png") -> dict:
     chains = draws.reshape(-1, NUMBER_CHAINS, draws.shape[-1])  # [sample, chain, parameter]
     median_counts = render_mejiro_counts(specification, np.median(draws, axis=0))  # [counts pixel^-1]
     figure_paths = [
-        plot_lens_image_fit(VISUAL_PATH / "mejiro_roman_lens_image_fit", specification["observed_counts"],
+        plot_lens_image_fit(prefix_visual_filename(visual_directory / f"mejiro_roman_lens_image_fit_{run_tag}"), specification["observed_counts"],
                             median_counts, median_counts, specification["pixel_scale"], typefileplot),
-        plot_lens_parameter_recovery(VISUAL_PATH / "mejiro_roman_lens_posterior", draws,
+        plot_lens_parameter_recovery(prefix_visual_filename(visual_directory / f"mejiro_roman_lens_posterior_{run_tag}"), draws,
                                      specification["true_parameters"], typefileplot, labels=LABELS),
         write_replicated_image_animation(posterior, specification),
-        plot_psf_mismodeling(specification, posterior, posterior_mismodeled, typefileplot),
+        plot_psf_mismodeling(specification, posterior, posterior_mismodeled, typefileplot,
+                     visual_directory=visual_directory, run_tag=run_tag),
     ]
     draws_mismodeled = np.asarray(posterior_mismodeled.listpostparagenrscalbase)
     return {
@@ -98,7 +100,7 @@ def run_one_subhalo_example(smoke: bool = False, typefileplot: str = "png",
     """Fit one same-plane TNFW subhalo in a Mejiro-simulated Roman exposure."""
     specification = simulate_mejiro_exposure(one_subhalo=True)
     output_root = Path(output_root) if output_root is not None else EXAMPLE_PATH / "one_subhalo_runs"
-    run_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8]
+    run_tag = utc_random_run_tag()
     run_name = f"mejiro_one_subhalo_{run_tag}"
     run_directory = output_root / run_name
     run_directory.mkdir(parents=True, exist_ok=False)
@@ -118,12 +120,12 @@ def run_one_subhalo_example(smoke: bool = False, typefileplot: str = "png",
     labels = labels_for_specification(specification)
     figure_paths = [
         plot_lens_image_fit(
-            visual_directory / "mejiro_one_subhalo_image_fit",
+            prefix_visual_filename(visual_directory / f"mejiro_one_subhalo_image_fit_{run_tag}"),
             specification["observed_counts"], median_counts, median_counts,
             specification["pixel_scale"], typefileplot,
         ),
         plot_lens_parameter_recovery(
-            visual_directory / "mejiro_one_subhalo_parameter_recovery",
+            prefix_visual_filename(visual_directory / f"mejiro_one_subhalo_parameter_recovery_{run_tag}"),
             draws, specification["true_parameters"], typefileplot, labels=labels,
         ),
     ]
@@ -151,16 +153,18 @@ def run_one_subhalo_example(smoke: bool = False, typefileplot: str = "png",
             "PCAT samples its lensing strength and position while scale and truncation radii stay fixed."
         ),
     }
-    (run_directory / "summary.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    summary_path = run_directory / f"pcat_mejiro_one_subhalo_summary_{run_tag}.json"
+    with summary_path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     summary["run_directory"] = run_directory
+    summary["summary_path"] = summary_path
     summary["figure_paths"] = [Path(path) for path in figure_paths]
     return summary
 
 
 def plot_psf_mismodeling(specification: dict, posterior: object, posterior_mismodeled: object,
-                         typefileplot: str) -> Path:
+                         typefileplot: str, *, visual_directory: Path | None = None,
+                         run_tag: str | None = None) -> Path:
     """Posterior offsets from the injected values, in posterior standard deviations, for both PSFs."""
     truth = specification["true_parameters"]
     figure, axis = plt.subplots(figsize=(7.0, 3.4), constrained_layout=True)
@@ -180,15 +184,27 @@ def plot_psf_mismodeling(specification: dict, posterior: object, posterior_mismo
     # above the axes, so no offset can fall behind it
     axis.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=8, fancybox=True, framealpha=1.0)
     axis.grid(False)
-    path = VISUAL_PATH / f"mejiro_roman_lens_psf_mismodeling.{typefileplot}"
-    print(f"Writing to {path}...")
-    figure.savefig(path, dpi=300 if typefileplot == "png" else None, bbox_inches="tight")
-    plt.close(figure)
+    visual_directory = VISUAL_PATH if visual_directory is None else visual_directory
+    run_tag = utc_random_run_tag() if run_tag is None else run_tag
+    path = visual_directory / f"mejiro_roman_lens_psf_mismodeling_{run_tag}.{typefileplot}"
+    path = prefix_visual_filename(path)
+    visual_directory.mkdir(parents=True, exist_ok=True)
+    try:
+        with TemporaryDirectory(prefix='pcat-figure-', dir=visual_directory) as temporary_directory:
+            temporary_path = Path(temporary_directory) / path.name
+            figure.savefig(temporary_path, dpi=300 if typefileplot == "png" else None, bbox_inches="tight")
+            print(f"Writing to {path}...")
+            os.link(temporary_path, path)
+    finally:
+        plt.close(figure)
     return path
 
 
 def write_replicated_image_animation(posterior: object, specification: dict) -> Path:
     """Animate replicated mejiro exposures from the initial prior draw to posterior samples."""
+    output_path = prefix_visual_filename(VISUAL_PATH / f"mejiro_roman_lens_replicated_{utc_random_run_tag()}.gif")
+    if output_path.exists() or output_path.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite {output_path}")
     # one fixed noise realization, so frames differ only through the lens model
     noise_seed = 2027
     images, labels = [], []
@@ -201,10 +217,16 @@ def write_replicated_image_animation(posterior: object, specification: dict) -> 
         # GIF rows run top-down, so flip to match the origin='lower' figures
         images.append(np.flipud(replicated))
         labels.append(phase_label)
-    return make_image_sequence_animation(
-        images, labels, VISUAL_PATH / "mejiro_roman_lens_replicated.gif", duration_ms=300,
-        title="mejiro Roman F129 lens, PCAT replicated exposure",
-    )
+    VISUAL_PATH.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='pcat-animation-', dir=VISUAL_PATH) as temporary_directory:
+        temporary_path = Path(temporary_directory) / output_path.name
+        make_image_sequence_animation(
+            images, labels, temporary_path, duration_ms=300,
+            title="mejiro Roman F129 lens, PCAT replicated exposure",
+        )
+        print(f"Writing to {output_path}...")
+        os.link(temporary_path, output_path)
+    return output_path
 
 
 def main() -> int:

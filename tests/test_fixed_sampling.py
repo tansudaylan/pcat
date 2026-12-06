@@ -26,6 +26,30 @@ def test_transit_timing_likelihood_uses_uncertainty_weighted_residuals():
         log_likelihood_transit_times([1.0], [1.0, 2.0], [1.0])
 
 
+def test_transit_timing_likelihood_reuses_shared_gaussian(monkeypatch):
+    from unittest.mock import Mock
+    import pcat.time_series as time_series
+    from pcat.likelihood import gaussian_log_likelihood
+
+    assert time_series.gaussian_log_likelihood is gaussian_log_likelihood
+    shared = Mock(wraps=gaussian_log_likelihood)
+    monkeypatch.setattr(time_series, 'gaussian_log_likelihood', shared)
+    observed = np.array([1., 3., 5.])
+    predicted = np.array([2., 1., 4.])
+    errors = np.array([1., 2., 3.])
+    reference = float(-0.5 * np.sum(((observed - predicted) / errors) ** 2))
+
+    actual = time_series.log_likelihood_transit_times(observed, predicted, errors)
+
+    assert actual == reference and type(actual) is float
+    shared.assert_called_once()
+    for argument, expected in zip(shared.call_args.args, (observed, predicted, errors)):
+        np.testing.assert_array_equal(argument, expected)
+    with pytest.raises(ValueError):
+        time_series.log_likelihood_transit_times(observed, predicted, np.zeros(3))
+    assert shared.call_count == 1
+
+
 def test_transit_time_likelihood_factory_uses_forward_predictor():
     transit_epochs = np.array([0.0, 1.0, 2.0])
     observed_times = np.array([1.0, 3.1, 5.0])
@@ -61,6 +85,26 @@ def test_retr_levipost_remains_stable_for_extreme_log_likelihoods():
     assert actual == pytest.approx(expected)
 
 
+@pytest.mark.parametrize('samples', [
+    np.array([-1000.0, -1001.0]), np.array([[1.0, 3.0], [-4.0, 10.0]]),
+    np.array([-1e300, -1e300]), np.array([-1000.0, 1000.0]),
+])
+def test_retr_levipost_reuses_shared_log_mean(samples, monkeypatch):
+    import importlib
+    from unittest.mock import Mock
+    from scipy.special import logsumexp
+
+    sampler = importlib.import_module('pcat.main')
+    reduction = Mock(wraps=sampler.logmeanexp)
+    monkeypatch.setattr(sampler, 'logmeanexp', reduction)
+    with np.errstate(under='ignore'):
+        expected = -logsumexp(-samples) + np.log(samples.size)
+        actual = retr_levipost(samples)
+    assert actual == expected
+    reduction.assert_called_once()
+    np.testing.assert_array_equal(reduction.call_args.args[0], -samples)
+
+
 @pytest.mark.parametrize("samples", [[], [np.nan], [np.inf], [-np.inf]])
 def test_retr_levipost_rejects_empty_or_nonfinite_samples(samples):
     with pytest.raises(ValueError, match="must not be empty|must be finite"):
@@ -75,6 +119,216 @@ def gaussian_log_likelihood(gdat, strgmodl, values):
 
 def scalar_log_likelihood(gdat, strgmodl, values):
     return -0.5 * values[0] ** 2
+
+
+def extreme_constant_log_likelihood(gdat, strgmodl, values):
+    return -1000.0
+
+
+def positive_extreme_log_likelihood(gdat, strgmodl, values):
+    return 1000.0
+
+
+@pytest.mark.parametrize('likelihood', [extreme_constant_log_likelihood, scalar_log_likelihood,
+                                       positive_extreme_log_likelihood])
+def test_prior_evidence_preserves_finite_log_likelihood(tmp_path, monkeypatch, likelihood):
+    import builtins
+    import importlib
+    from scipy.special import logsumexp
+
+    class CapturedPriorEvidence(Exception):
+        pass
+
+    captured = {}
+
+    def capture_assignment(state, name, value):
+        if name == 'prioleviprio':
+            captured['samples'] = state.listpriolliktotl.copy()
+            captured['evidence'] = value
+            raise CapturedPriorEvidence
+        return builtins.setattr(state, name, value)
+
+    sampler = importlib.import_module('pcat.main')
+    monkeypatch.setattr(sampler, 'setattr', capture_assignment, raising=False)
+    with pytest.raises(CapturedPriorEvidence):
+        sample(
+            typeexpr='gener', retr_llik=likelihood, parameter_names=('x',),
+            prior_types=('self',), prior_minima=(-1.,), prior_maxima=(1.,),
+            initial_values=(0.,), proposal_scales=(0.1,), pathbase=str(tmp_path),
+            strgcnfg='prior_evidence_extreme', numbproc=1, numbswep=12, numbburn=4, numbsamp=8,
+            typeseed=7, checprio=True, boolmakeplot=False, boolmakeplotinit=False,
+            boolmakeplotfram=False, boolmakeplotfinlpost=False, boolmakeplotfinlprio=False,
+            makeanim=False, typeverb=0,
+        )
+    assert np.isfinite(captured['samples']).all()
+    expected = logsumexp(captured['samples']) - np.log(captured['samples'].size)
+    assert captured['evidence'] == pytest.approx(expected, abs=1e-12)
+
+
+def test_native_sampler_saves_rng_state_through_shared_pickle_stream(tmp_path, monkeypatch):
+    import importlib
+    import pickle
+    from tdpy.serialization import dump_pickle
+
+    sampler = importlib.import_module('pcat.main')
+    assert sampler.dump_pickle is dump_pickle
+    captured = []
+
+    def capture(value, stream, **kwargs):
+        if Path(stream.name).name == 'stat.p':
+            captured.append((Path(stream.name), pickle.dumps(value), stream.closed, kwargs))
+        return dump_pickle(value, stream, **kwargs)
+
+    monkeypatch.setattr(sampler, 'dump_pickle', capture)
+    original_state = np.random.get_state()
+    try:
+        result = sample(
+            typeexpr='gener', retr_llik=scalar_log_likelihood, parameter_names=('x',),
+            prior_types=('self',), prior_minima=(-2.,), prior_maxima=(2.,), initial_values=(0.,),
+            pathbase=str(tmp_path), strgcnfg='rng_state_pickle', numbproc=1, numbswep=8,
+            numbburn=2, numbsamp=6, typeseed=7, boolmakeplot=False, boolmakeplotinit=False,
+            boolmakeplotfram=False, boolmakeplotfinlpost=False, makeanim=False, typeverb=0,
+        )
+    finally:
+        np.random.set_state(original_state)
+
+    assert len(captured) == 1
+    path, expected, was_closed, kwargs = captured[0]
+    assert path == Path(result.pathoutpcnfg) / 'stat.p'
+    assert not was_closed and not kwargs
+    print(f'Reading from {path}...')
+    assert path.read_bytes() == expected
+
+
+def test_saving_legacy_state_preserves_all_worker_samples(tmp_path):
+    import h5py
+
+    traces = []
+    for save_state in (False, True):
+        result = sample(
+            typeexpr='gener', retr_llik=scalar_log_likelihood, parameter_names=('x',),
+            prior_types=('self',), prior_minima=(-2.,), prior_maxima=(2.,), initial_values=(1.,),
+            proposal_scales=(0.1,), pathbase=str(tmp_path), strgcnfg=f'saved_state_{save_state}',
+            numbproc=2, numbswep=12, numbburn=4, numbsamp=8, typeseed=7,
+            boolcheckconv=False, boolsavestat=save_state, forcsavestat=True,
+            boolmakeplot=False, boolmakeplotinit=False, boolmakeplotfram=False,
+            boolmakeplotfinlpost=False, makeanim=False, typeverb=0,
+        )
+        worker_traces = []
+        for worker in range(2):
+            with h5py.File(Path(result.pathoutpcnfg) / f'gdatmodi{worker:04d}post.h5', 'r') as stream:
+                worker_traces.append(stream['listpostparagenrscalfull'][()])
+        if save_state:
+            state_path = Path(result.pathoutpcnfg).parent / 'stat_saved_state_True.h5'
+            with h5py.File(state_path, 'r') as stream:
+                np.testing.assert_array_equal(stream['x'][()], worker_traces[0][-1, 0])
+                assert stream['lliktotl'][()] == pytest.approx(-0.5 * stream['x'][()] ** 2)
+        traces.append(worker_traces)
+
+    for saved, unsaved in zip(traces[1], traces[0]):
+        np.testing.assert_array_equal(saved, unsaved)
+
+
+def test_native_burn_in_covariance_matches_recorded_states(tmp_path, monkeypatch):
+    import importlib
+
+    sampler = importlib.import_module('pcat.main')
+    captured = {'states': []}
+    update = sampler._update_burn_covariance
+    render = sampler._plot_burn_in_covariance
+
+    def record_state(count, mean, sum_products, values):
+        captured['states'].append(values.copy())
+        return update(count, mean, sum_products, values)
+
+    def record_covariance(covariance, labels, output_path, typefileplot):
+        captured['covariance'] = covariance.copy()
+        captured['path'] = render(covariance, labels, output_path, typefileplot)
+        return captured['path']
+
+    monkeypatch.setattr(sampler, '_update_burn_covariance', record_state)
+    monkeypatch.setattr(sampler, '_plot_burn_in_covariance', record_covariance)
+    plotted = sample(
+        typeexpr='gener', retr_llik=gaussian_log_likelihood, parameter_names=('x', 'y'),
+        prior_types=('self', 'self'), prior_minima=(-5., -7.), prior_maxima=(5., 7.),
+        initial_values=(0., 0.), proposal_scales=(0.08, 0.08), pathbase=str(tmp_path),
+        strgcnfg='burn_covariance', numbproc=1, numbswep=12, numbburn=4, numbsamp=8,
+        typeseed=7, boolmakeplot=True, boolmakeplotinit=False, boolmakeplotfram=False,
+        boolmakeplotfinlpost=False, makeanim=False, typeverb=0,
+    )
+
+    assert len(captured['states']) == 4
+    np.testing.assert_allclose(captured['covariance'], np.cov(np.stack(captured['states']), rowvar=False),
+                               rtol=1e-12, atol=1e-16)
+    assert Path(captured['path']).is_file()
+    unplotted = sample(
+        typeexpr='gener', retr_llik=gaussian_log_likelihood, parameter_names=('x', 'y'),
+        prior_types=('self', 'self'), prior_minima=(-5., -7.), prior_maxima=(5., 7.),
+        initial_values=(0., 0.), proposal_scales=(0.08, 0.08), pathbase=str(tmp_path),
+        strgcnfg='burn_covariance_no_plot', numbproc=1, numbswep=12, numbburn=4, numbsamp=8,
+        typeseed=7, boolmakeplot=False, boolmakeplotinit=False, boolmakeplotfram=False,
+        boolmakeplotfinlpost=False, makeanim=False, typeverb=0,
+    )
+    assert len(captured['states']) == 4
+    np.testing.assert_array_equal(plotted.listpostparagenrunitfull, unplotted.listpostparagenrunitfull)
+    np.testing.assert_array_equal(plotted.listpostlogprob, unplotted.listpostlogprob)
+
+
+def test_online_burn_covariance_preserves_nonzero_cross_terms():
+    import importlib
+
+    sampler = importlib.import_module('pcat.main')
+    values = np.array([[0.1, 0.8], [0.4, 0.4], [0.9, 0.1]])
+    original = values.copy()
+    count, mean, sum_products = 0, np.zeros(2), np.zeros((2, 2))
+    for row in values:
+        count, mean, sum_products = sampler._update_burn_covariance(count, mean, sum_products, row)
+    covariance = (sum_products + sum_products.T) / (2. * (count - 1))
+    np.testing.assert_allclose(covariance, np.cov(values, rowvar=False), rtol=1e-14, atol=1e-16)
+    assert covariance[0, 1] < 0.
+    np.testing.assert_array_equal(values, original)
+
+
+@pytest.mark.parametrize('burn', [0, 1])
+def test_native_short_burn_in_does_not_invent_covariance(tmp_path, monkeypatch, burn):
+    import importlib
+
+    sampler = importlib.import_module('pcat.main')
+    monkeypatch.setattr(sampler, '_plot_burn_in_covariance',
+                        lambda *args: pytest.fail('Covariance requires at least two states'))
+    sample(
+        typeexpr='gener', retr_llik=scalar_log_likelihood, parameter_names=('x',),
+        prior_types=('self',), prior_minima=(-2.,), prior_maxima=(2.,), initial_values=(0.,),
+        pathbase=str(tmp_path), strgcnfg='short_burn', numbproc=1, numbswep=8,
+        numbburn=burn, numbsamp=8 - burn, typeseed=7, boolmakeplot=True,
+        boolmakeplotinit=False, boolmakeplotfram=False, boolmakeplotfinlpost=False,
+        makeanim=False, typeverb=0,
+    )
+
+
+def test_native_burn_in_covariance_keeps_worker_outputs_separate(tmp_path):
+    sample(
+        typeexpr='gener', retr_llik=scalar_log_likelihood, parameter_names=('x',),
+        prior_types=('self',), prior_minima=(-2.,), prior_maxima=(2.,), initial_values=(0.,),
+        pathbase=str(tmp_path), strgcnfg='two_chain_covariance', numbproc=2, numbswep=8,
+        numbburn=2, numbsamp=6, typeseed=7, boolmakeplot=True,
+        boolmakeplotinit=False, boolmakeplotfram=False, boolmakeplotfinlpost=False,
+        makeanim=False, typeverb=0,
+    )
+    outputs = list(tmp_path.glob('pcat_runs/two_chain_covariance/visuals/post/opti/burn_in_sample_covariance*.png'))
+    assert {output.name for output in outputs} == {'burn_in_sample_covariance0.png',
+                                                    'burn_in_sample_covariance1.png'}
+
+
+@pytest.mark.parametrize('typefileplot', ['png', 'pdf'])
+def test_burn_in_covariance_plot_supports_output_formats(tmp_path, typefileplot):
+    import importlib
+
+    sampler = importlib.import_module('pcat.main')
+    output = sampler._plot_burn_in_covariance(np.array([[0.2, -0.1], [-0.1, 0.3]]),
+                                             ['x', 'y'], tmp_path / 'covariance', typefileplot)
+    assert Path(output).suffix == '.' + typefileplot
+    assert Path(output).is_file()
 
 
 def test_tempered_burn_history_is_persisted_and_finishes_before_sampling(tmp_path):
@@ -607,6 +861,265 @@ def test_fixed_chains_native_seed_controls_reproducibility(tmp_path, second_seed
         assert not np.array_equal(outputs[0][0], outputs[1][0])
 
 
+@pytest.mark.parametrize('scale', ['self', 'gaus'])
+def test_fixed_chains_keep_distinct_initial_values(tmp_path, scale):
+    initial = np.array([[-0.5], [0.5]])
+    original = initial.copy()
+    chain, logprob = sample_fixed_chains(
+        None, lambda values, state: values[0], None, ('x',), (scale,),
+        (-1.,), (1.,), None, None, initial, 2, 8, 0,
+        pathbase=tmp_path, seed=7, booldiag=False,
+        booladaptstdp=False, proposal_scales=(1.e-12,),
+    )
+    np.testing.assert_array_equal(initial, original)
+    assert chain.shape == (2, 8, 1) and logprob.shape == (2, 8)
+    np.testing.assert_allclose(chain[:, :, 0], np.broadcast_to(initial, (2, 8)), atol=1.e-9, rtol=0.)
+    np.testing.assert_allclose(logprob, chain[:, :, 0], atol=1.e-12, rtol=0.)
+
+
+@pytest.mark.parametrize('initial', [
+    np.array([[-1.], [0.5]]), np.array([[-1.5], [0.5]]),
+    np.array([[np.nan], [0.5]]), np.array([[0. + 0.j], [0.5 + 0.j]]),
+    np.ma.array([[0.], [0.5]], mask=[[True], [False]]),
+])
+def test_fixed_chains_reject_invalid_individual_initial_values(tmp_path, monkeypatch, initial):
+    import pcat.main as pcat_main
+
+    monkeypatch.setattr(pcat_main, 'worksamp', lambda *args, **kwargs: pytest.fail('Workers started'))
+    with pytest.raises(ValueError, match='initial values'):
+        sample_fixed_chains(
+            None, constant_legacy_likelihood, None, ('x',), ('self',),
+            (-1.,), (1.,), None, None, initial, 2, 8, 0,
+            pathbase=tmp_path, seed=7, booldiag=False,
+        )
+
+
+def test_continue_fixed_chains_appends_each_worker_without_changing_previous_draws(tmp_path):
+    from pcat.fixed import continue_fixed_chains
+
+    old_chain = np.array([[[-0.5]], [[0.5]]])
+    old_logprob = np.array([[-0.5], [0.5]])
+    old_chain_copy, old_logprob_copy = old_chain.copy(), old_logprob.copy()
+    chain, logprob = continue_fixed_chains(
+        (old_chain, old_logprob), None, lambda values, state: values[0], None,
+        ('x',), ('self',), (-1.,), (1.,), None, None, 8,
+        pathbase=tmp_path, seed=7, booladaptstdp=False, proposal_scales=(1.e-12,),
+    )
+    assert chain.shape == (2, 9, 1) and logprob.shape == (2, 9)
+    np.testing.assert_array_equal(chain[:, :1], old_chain_copy)
+    np.testing.assert_array_equal(logprob[:, :1], old_logprob_copy)
+    np.testing.assert_allclose(chain[:, 1:, 0], np.broadcast_to(old_chain[:, -1], (2, 8)), atol=1.e-9, rtol=0.)
+    np.testing.assert_allclose(logprob[:, 1:], chain[:, 1:, 0], atol=1.e-12, rtol=0.)
+    np.testing.assert_array_equal(old_chain, old_chain_copy)
+    np.testing.assert_array_equal(old_logprob, old_logprob_copy)
+
+
+@pytest.mark.parametrize('scale,log_prior', [
+    ('self', None), ('gaus', lambda values, state: -values[0] ** 2),
+])
+def test_continue_fixed_chains_extends_native_run(tmp_path, scale, log_prior):
+    from pcat.sampling import continue_fixed_chains
+
+    model = (None, constant_legacy_likelihood, log_prior, ('x',), (scale,), (-1.,), (1.,), None, None)
+    previous = sample_fixed_chains(
+        *model, np.array([[-0.5], [0.5]]), 2, 4, 0,
+        pathbase=tmp_path / 'first', seed=5, booladaptstdp=False, proposal_scales=(1.e-12,),
+    )
+    result = continue_fixed_chains(
+        previous, *model, 4, pathbase=tmp_path / 'continued', seed=7, proposal_scales=(1.e-12,),
+    )
+    for before, after in zip(previous, result):
+        assert after.shape[1] == before.shape[1] + 4
+        np.testing.assert_array_equal(after[:, :4], before)
+    np.testing.assert_allclose(result[0][:, 4:, 0], np.broadcast_to(previous[0][:, -1, :], (2, 4)),
+                               atol=1.e-9, rtol=0.)
+
+
+def test_continue_fixed_chains_counts_custom_prior_once_for_likelihood_array(tmp_path):
+    from pcat.sampling import continue_fixed_chains
+
+    model = (None, lambda values, state: np.array([-3. - values[0] ** 2, -4.]),
+             lambda values, state: -2. * values[0] ** 2,
+             ('x',), ('self',), (-1.,), (1.,), None, None)
+    previous = sample_fixed_chains(
+        *model, np.array([[0.5]]), 1, 4, 0,
+        pathbase=tmp_path / 'first', seed=5, booladaptstdp=False, proposal_scales=(0.01,),
+    )
+    result = continue_fixed_chains(
+        previous, *model, 4, pathbase=tmp_path / 'continued', seed=7, proposal_scales=(0.01,),
+    )
+
+    assert result[0].shape == (1, 8, 1)
+    np.testing.assert_array_equal(result[0][:, :4], previous[0])
+    np.testing.assert_array_equal(result[1][:, :4], previous[1])
+    np.testing.assert_allclose(result[1], -7. - 3. * result[0][..., 0] ** 2)
+
+
+def test_continue_fixed_chains_rejects_single_worker_prior_boundary(tmp_path, monkeypatch):
+    import pcat.main as pcat_main
+    from pcat.fixed import continue_fixed_chains
+
+    monkeypatch.setattr(pcat_main, 'worksamp', lambda *args, **kwargs: pytest.fail('Workers started'))
+    with pytest.raises(ValueError, match='initial values'):
+        continue_fixed_chains(
+            (np.array([[[-1.]]]), np.array([[0.]])), None, constant_legacy_likelihood, None,
+            ('x',), ('self',), (-1.,), (1.,), None, None, 4, pathbase=tmp_path, seed=7,
+        )
+
+
+def test_continue_fixed_chains_rejects_changed_likelihood_before_sampling(monkeypatch):
+    import pcat.fixed as fixed
+
+    previous = (np.array([[[0.25]]]), np.array([[0.25]]))
+    monkeypatch.setattr(fixed, 'sample_fixed_chains', lambda *args, **kwargs: pytest.fail('Sampler started'))
+    with pytest.raises(ValueError, match='saved log posterior'):
+        fixed.continue_fixed_chains(
+            previous, None, lambda values, state: values[0] + 1., None,
+            ('x',), ('self',), (-1.,), (1.,), None, None, 4, seed=7,
+        )
+
+
+def test_continue_fixed_chains_checks_every_worker(monkeypatch):
+    import pcat.fixed as fixed
+
+    previous = (np.array([[[-0.5]], [[0.5]]]), np.array([[-0.5], [8.0]]))
+    monkeypatch.setattr(fixed, 'sample_fixed_chains', lambda *args, **kwargs: pytest.fail('Sampler started'))
+    with pytest.raises(ValueError, match='saved log posterior'):
+        fixed.continue_fixed_chains(
+            previous, None, lambda values, state: values[0], None,
+            ('x',), ('self',), (-1.,), (1.,), None, None, 4, seed=7,
+        )
+
+
+def test_continue_fixed_chains_rejects_extreme_mismatch_without_overflow(monkeypatch):
+    import pcat.fixed as fixed
+
+    monkeypatch.setattr(fixed, 'sample_fixed_chains', lambda *args, **kwargs: pytest.fail('Sampler started'))
+    with np.errstate(all='raise'), pytest.raises(ValueError, match='saved log posterior'):
+        fixed.continue_fixed_chains(
+            (np.array([[[0.]]]), np.array([[1.e308]])), None, lambda values, state: -1.e308, None,
+            ('x',), ('self',), (-1.,), (1.,), None, None, 1, seed=7,
+        )
+
+
+@pytest.mark.parametrize('saved,expected_match', [(0.375, True), (0.25, False)])
+def test_continue_fixed_chains_checks_custom_gaussian_prior(monkeypatch, saved, expected_match):
+    import pcat.fixed as fixed
+
+    calls = []
+
+    def sampler(*args, **kwargs):
+        calls.append(True)
+        return np.zeros((1, 1, 1)), np.zeros((1, 1))
+
+    monkeypatch.setattr(fixed, 'sample_fixed_chains', sampler)
+    arguments = ((np.array([[[0.5]]]), np.array([[saved]])), None,
+                 lambda values, state: values[0], lambda values, state: -values[0] ** 2,
+                 ('x',), ('gaus',), (-1.,), (1.,), (0.,), (1.,), 1)
+    if expected_match:
+        fixed.continue_fixed_chains(*arguments, seed=7)
+        assert calls == [True]
+    else:
+        with pytest.raises(ValueError, match='saved log posterior'):
+            fixed.continue_fixed_chains(*arguments, seed=7)
+        assert not calls
+
+
+def test_continue_fixed_chains_checks_on_copied_callback_state(monkeypatch):
+    import pcat.fixed as fixed
+
+    previous = (np.array([[[-0.5]], [[0.5]]]), np.array([[0.5], [1.5]]))
+    state = {'calls': 0}
+
+    def likelihood(values, local_state):
+        local_state['calls'] += 1
+        result = values[0] + local_state['calls']
+        values[0] = 100.
+        return result
+
+    monkeypatch.setattr(fixed, 'sample_fixed_chains', lambda *args, **kwargs: (
+        np.zeros((2, 1, 1)), np.zeros((2, 1)),
+    ))
+    fixed.continue_fixed_chains(
+        previous, state, likelihood, None, ('x',), ('self',),
+        (-1.,), (1.,), None, None, 1, seed=7,
+    )
+    assert state == {'calls': 0}
+    np.testing.assert_array_equal(previous[0][:, 0, 0], [-0.5, 0.5])
+
+
+def test_continue_fixed_chains_extends_single_gaussian_worker(tmp_path):
+    from pcat.fixed import continue_fixed_chains
+
+    previous = (np.array([[[0.5]]]), np.array([[0.5]]))
+    chain, logprob = continue_fixed_chains(
+        previous, None, lambda values, state: values[0], None, ('x',), ('gaus',),
+        (-1.,), (1.,), (0.,), (1.,), 4, pathbase=tmp_path, seed=7, proposal_scales=(1.e-12,),
+    )
+    np.testing.assert_array_equal(chain[:, :1], previous[0])
+    np.testing.assert_array_equal(logprob[:, :1], previous[1])
+    np.testing.assert_allclose(chain[:, 1:, 0], 0.5, atol=1.e-9, rtol=0.)
+    np.testing.assert_allclose(logprob[:, 1:], chain[:, 1:, 0], atol=1.e-12, rtol=0.)
+
+
+def test_continue_fixed_chains_handles_zero_likelihood_at_endpoint_mean(tmp_path):
+    from pcat.fixed import continue_fixed_chains
+
+    previous = (np.array([[[-0.5]], [[0.5]]]), np.zeros((2, 1)))
+    chain, logprob = continue_fixed_chains(
+        previous, None, lambda values, state: 0. if abs(values[0]) > 0.25 else -np.inf, None,
+        ('x',), ('self',), (-1.,), (1.,), None, None, 4,
+        pathbase=tmp_path, seed=7, proposal_scales=(1.e-12,),
+    )
+    np.testing.assert_array_equal(chain[:, :1], previous[0])
+    np.testing.assert_array_equal(logprob[:, :1], previous[1])
+    np.testing.assert_allclose(chain[:, 1:, 0], np.broadcast_to(previous[0][:, -1, :], (2, 4)),
+                               atol=1.e-9, rtol=0.)
+    assert np.isfinite(logprob).all()
+
+
+@pytest.mark.parametrize('scale,minima,maxima,means,stdvs', [
+    ('self', (0.,), (0.,), None, None),
+    ('self', np.ma.array([-1.], mask=[True]), (1.,), None, None),
+    ('gaus', (-1.,), (1.,), (0.,), (0.,)),
+    ('gaus', (-1.,), (1.,), (np.nan,), (1.,)),
+    ('unknown', (-1.,), (1.,), None, None),
+])
+def test_continue_fixed_chains_rejects_invalid_prior_before_sampling(monkeypatch, scale, minima, maxima, means, stdvs):
+    import pcat.fixed as fixed
+
+    monkeypatch.setattr(fixed, 'sample_fixed_chains', lambda *args, **kwargs: pytest.fail('Sampler started'))
+    with pytest.raises(ValueError, match='Chain initial values'):
+        fixed.continue_fixed_chains(
+            (np.zeros((1, 1, 1)), np.zeros((1, 1))), None, constant_legacy_likelihood, None,
+            ('x',), (scale,), minima, maxima, means, stdvs, 1, seed=7,
+        )
+
+
+@pytest.mark.parametrize('previous,sample_count,seed,options', [
+    ((np.zeros((2, 1, 1)), np.zeros((1, 1))), 1, 7, {}),
+    ((np.zeros((2, 0, 1)), np.zeros((2, 0))), 1, 7, {}),
+    ((np.ma.array(np.zeros((2, 1, 1)), mask=True), np.zeros((2, 1))), 1, 7, {}),
+    ((np.zeros((2, 1, 1)), np.full((2, 1), np.nan)), 1, 7, {}),
+    ((np.zeros((2, 1, 1)), np.zeros((2, 1))), 0, 7, {}),
+    ((np.zeros((2, 1, 1)), np.zeros((2, 1))), 1, True, {}),
+    ((np.zeros((2, 1, 1)), np.zeros((2, 1))), 1, 2 ** 32 - 1, {}),
+    ((np.zeros((2, 1, 1)), np.zeros((2, 1))), 1, 7, {'typeseed': 7}),
+    ((np.zeros((2, 1, 1)), np.zeros((2, 1))), 1, 7, {'booladaptstdp': True}),
+    ((np.zeros((2, 1, 1)), np.zeros((2, 1))), 1, 7, {'boolseedchan': False}),
+    ((np.zeros((2, 1, 1)), np.zeros((2, 1))), 1, 7, {'return_state': True}),
+])
+def test_continue_fixed_chains_rejects_invalid_inputs_before_sampling(monkeypatch, previous, sample_count, seed, options):
+    import pcat.fixed as fixed
+
+    monkeypatch.setattr(fixed, 'sample_fixed_chains', lambda *args, **kwargs: pytest.fail('Sampler started'))
+    with pytest.raises(ValueError):
+        fixed.continue_fixed_chains(
+            previous, None, constant_legacy_likelihood, None, ('x',), ('self',),
+            (-1.,), (1.,), None, None, sample_count, seed=seed, **options,
+        )
+
+
 def test_fixed_chains_estimate_constant_likelihood_evidence(tmp_path):
     chain, logprob, evidence = sample_fixed_chains(
         None, constant_legacy_likelihood, None, ('x',), ('self',),
@@ -770,7 +1283,7 @@ def test_native_sampler_preserves_unrelated_empty_output_directories(tmp_path):
 
 
 def test_single_parameter_proposals_adapt_only_selected_scale(tmp_path):
-    sample(
+    result = sample(
         typeexpr='gener',
         retr_llik=gaussian_log_likelihood,
         parameter_names=('x', 'y'),
@@ -800,6 +1313,9 @@ def test_single_parameter_proposals_adapt_only_selected_scale(tmp_path):
     worker = readfile(str(worker_path))
     assert worker.numbpropstdp.sum() == 200
     assert np.all(worker.numbpropstdp > 50)
+    assert np.any(worker.stdp != result.stdp)
+    assert np.all(np.isfinite(worker.stdp))
+    assert np.all((worker.stdp > 0) & (worker.stdp <= 1))
 
 
 def test_dynamic_convergence_stops_sampling_early_single_process(tmp_path):
@@ -858,6 +1374,24 @@ def test_dynamic_convergence_stops_sampling_early_multiple_processes(tmp_path):
     assert result.boolconv is True
     assert result.numbswep < 200_000
     assert np.all(np.isfinite(result.listpostparagenrscalbase))
+    proposed = np.asarray(result.listpostdeltllikprop)
+    accepted = np.asarray(result.listpostboolpropaccp)
+    evaluated = np.asarray(result.listpostboolpropfilt)
+    assert proposed.shape == accepted.shape == evaluated.shape
+    assert proposed.size == result.numbswep * result.numbproc
+    assert proposed.reshape(-1, result.numbproc).shape == (result.numbswep, result.numbproc)
+    assert np.isnan(proposed[~evaluated.astype(bool)]).all()
+    log_ratio = np.asarray(result.listpostaccplprb)
+    probability = np.asarray(result.listpostaccpprob)
+    assert log_ratio.shape == probability.shape == proposed.shape
+    with np.errstate(under='ignore', invalid='ignore'):
+        expected = np.exp(np.minimum(log_ratio, 0.))
+    expected = np.where(np.isfinite(expected), expected, 0.)
+    np.testing.assert_allclose(probability, expected, rtol=1e-12, atol=0.)
+    assert np.all(probability[accepted.astype(bool)] > 0.)
+    from pcat.main import _plot_mcmc_proposal_likelihood_changes
+    result.pathpostfinl = str(tmp_path)
+    assert Path(_plot_mcmc_proposal_likelihood_changes(result, 'post')).is_file()
 
 
 def test_demc_proposal_recovers_gaussian_posterior_without_bias(tmp_path):

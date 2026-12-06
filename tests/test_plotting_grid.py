@@ -26,6 +26,43 @@ def test_plot_grid_masks_missing_features_per_panel(tmp_path):
     plt.close(figure)
 
 
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('allow_missing', [False, True])
+def test_plot_grid_reuses_finite_pair_mask(dtype, allow_missing, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import matplotlib.pyplot as plt
+    from pcat import plotting
+    from tdpy.statistics import finite_pair_mask
+
+    samples = np.array([[1., 2., 3.], [2., 3., 4.], [-1., 4., 5.],
+                        [4., 0., -1.], [5., 6., 7.]], dtype=dtype)
+    if allow_missing:
+        samples[1, 0] = np.nan
+        samples[4, 1] = np.inf
+    original = samples.copy()
+    monkeypatch.setattr(plotting, 'finite_pair_mask',
+                        lambda first, second: np.isfinite(first) & np.isfinite(second))
+    expected = plot_grid(tmp_path / 'old', 'grid', samples, ('x', 'y', 'z'),
+                         scalpara=('log', 'linear', 'log'), allow_missing=allow_missing, return_figure=True)
+    shared = Mock(wraps=finite_pair_mask)
+    monkeypatch.setattr(plotting, 'finite_pair_mask', shared)
+    actual = plot_grid(tmp_path / 'new', 'grid', samples, ('x', 'y', 'z'),
+                       scalpara=('log', 'linear', 'log'), allow_missing=allow_missing, return_figure=True)
+    try:
+        for index in (3, 6, 7):
+            np.testing.assert_array_equal(actual.axes[index].collections[0].get_offsets(),
+                                          expected.axes[index].collections[0].get_offsets())
+        for index in (0, 4, 8):
+            assert len(actual.axes[index].patches) == len(expected.axes[index].patches)
+            for actual_patch, expected_patch in zip(actual.axes[index].patches, expected.axes[index].patches):
+                np.testing.assert_array_equal(actual_patch.get_xy(), expected_patch.get_xy())
+        assert shared.call_count == (3 if allow_missing else 0)
+        np.testing.assert_equal(samples, original)
+    finally:
+        plt.close(expected)
+        plt.close(actual)
+
+
 def test_plot_grid_labels_categorical_axes(tmp_path):
     import matplotlib.pyplot as plt
 
@@ -99,6 +136,28 @@ def test_plot_grid_keeps_samples_visible_in_both_themes(tmp_path, monkeypatch, t
     with Image.open(path) as image:
         expected = tuple(int(channel * 255) for channel in to_rgba(background)[:3])
         assert image.convert('RGB').getpixel((0, 0)) == expected
+
+
+def test_plot_grid_requested_dark_theme_preserves_white_output(tmp_path):
+    from PIL import Image
+
+    samples = np.linspace(0, 1, 100)
+    white = plot_grid(tmp_path / 'posterior', 'grid', samples, ('x',), typefileplot='png')
+    original = white.read_bytes()
+    dark = plot_grid(tmp_path / 'posterior', 'grid', samples, ('x',),
+                     typefileplot='png', typevisuback='dark')
+    assert 'darktheme' not in white.stem.split('_')
+    assert 'darktheme' in dark.stem.split('_')
+    assert white != dark and white.read_bytes() == original
+    with Image.open(dark) as image:
+        assert image.convert('RGB').getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_plot_grid_rejects_conflicting_theme_options(tmp_path):
+    with pytest.raises(ValueError, match='must agree'):
+        plot_grid(tmp_path / 'posterior', 'grid', np.arange(3.), ('x',),
+                  typeplotback='white', typevisuback='dark')
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize('shape', [(2, 4), (4, 2), (4, 4)])
@@ -346,6 +405,27 @@ def test_lens_image_fit_subtracts_integer_counts_without_wrapping_or_rounding(tm
     np.testing.assert_array_equal(model, originals[1])
 
 
+def test_lens_image_fit_reuses_standardized_residual_after_exact_subtraction(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from pcat import plotting
+    from tdpy.statistics import standardized_residual
+
+    observed = np.array([[2**53 + 1, 2**53 + 3]], dtype=np.uint64)
+    model = np.array([[2**53, 2**53 + 1]], dtype=np.uint64)
+    variance = np.array([[4., 9.]])
+    original = observed.copy(), model.copy(), variance.copy()
+    assert plotting.standardized_residual is standardized_residual
+    shared = Mock(wraps=standardized_residual)
+    monkeypatch.setattr(plotting, 'standardized_residual', shared)
+    result = plotting.plot_lens_image_fit(tmp_path / 'exact_residual', observed, model, variance, .1)
+    assert result.is_file()
+    shared.assert_called_once()
+    np.testing.assert_array_equal(shared.call_args.args[0], [[1., 2.]])
+    np.testing.assert_array_equal(shared.call_args.args[1], variance)
+    for actual, expected in zip((observed, model, variance), original):
+        np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize('hidden_value', [1e12, np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize('mask_position', [0, 3])
 def test_lens_image_fit_uses_only_visible_observations_for_count_limits(tmp_path, monkeypatch, hidden_value, mask_position):
@@ -402,6 +482,32 @@ def test_lens_image_fit_preserves_unmasked_nan_percentile(tmp_path, monkeypatch,
     np.testing.assert_array_equal(observed, original)
 
 
+@pytest.mark.parametrize('observed', [
+    np.array([[-4., -3.], [-2., -1.]]),
+    np.array([[-2., 0.], [1., 3.]]),
+    np.array([[-2., np.nan], [1., 3.]]),
+    np.ma.array([[-999., -2.], [1., 3.]], mask=[[True, False], [False, False]]),
+])
+def test_lens_image_fit_preserves_negative_visible_counts(tmp_path, monkeypatch, observed):
+    from pcat import plotting
+
+    original = observed.copy()
+    visible = np.ma.asarray(observed).compressed()
+    expected = (min(0., np.nanmin(visible)), max(0., np.nanpercentile(visible, 99.5)))
+    limits = []
+    save = plotting.save_figure
+
+    def capture(figure, path, **kwargs):
+        limits.extend(axis.images[0].get_clim() for axis in figure.axes if axis.images)
+        return save(figure, path, **kwargs)
+
+    monkeypatch.setattr(plotting, 'save_figure', capture)
+    result = plotting.plot_lens_image_fit(tmp_path / 'negative_counts', observed, np.zeros((2, 2)), 1.0, 0.1)
+    assert result.is_file()
+    assert limits == [expected, expected, (-5., 5.)]
+    np.testing.assert_array_equal(observed, original)
+
+
 def test_lens_image_fit_rejects_fully_masked_observations_before_rendering(tmp_path, monkeypatch):
     from unittest.mock import Mock
     from matplotlib import pyplot as plt
@@ -412,6 +518,27 @@ def test_lens_image_fit_rejects_fully_masked_observations_before_rendering(tmp_p
     with pytest.raises(ValueError, match='unmasked pixel'):
         plotting.plot_lens_image_fit(tmp_path / 'masked_observation', np.ma.masked_all((2, 2)), np.ones((2, 2)), 1.0, 0.1)
     render.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('observed', [
+    np.full((2, 2), np.nan),
+    np.array([[1., np.inf], [2., 3.]]),
+    np.array([[1., -np.inf], [2., 3.]]),
+    np.ma.array([[np.nan, 2.], [np.nan, 4.]], mask=[[False, True], [False, True]]),
+])
+def test_lens_image_fit_rejects_undefined_count_limits_before_rendering(tmp_path, monkeypatch, observed):
+    from unittest.mock import Mock
+    from matplotlib import pyplot as plt
+    from pcat import plotting
+
+    original = observed.copy()
+    render = Mock(side_effect=AssertionError('Invalid observation reached figure creation'))
+    monkeypatch.setattr(plt, 'subplots', render)
+    with np.errstate(all='raise'), pytest.raises(ValueError, match='finite unmasked'):
+        plotting.plot_lens_image_fit(tmp_path / 'invalid_counts', observed, np.ones((2, 2)), 1.0, 0.1)
+    render.assert_not_called()
+    np.testing.assert_array_equal(observed, original)
     assert list(tmp_path.iterdir()) == []
 
 

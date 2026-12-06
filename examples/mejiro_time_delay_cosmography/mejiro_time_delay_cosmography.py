@@ -4,10 +4,8 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 from pathlib import Path
-from uuid import uuid4
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -15,6 +13,8 @@ from astropy.cosmology import FlatLambdaCDM
 from lenstronomy.LensModel.lens_model import LensModel
 from lenstronomy.LensModel.Solver.lens_equation_solver import LensEquationSolver
 from tdpy.cli import add_plot_arguments, add_smoke_argument
+from tdpy.paths import utc_random_run_tag
+from tdpy.statistics import exp_relative_to_max, finite_positive_mask
 
 from pcat.demo import configure_example_style, save_example_figure
 from pcat.fixed import sample_fixed_chains
@@ -150,7 +150,7 @@ def time_delay_log_likelihood(values, state) -> float:
     predicted = scale_time_delays(state["reference_delays_days"], h0, state["reference_h0"])
     observed = state["observed_delays_days"]
     errors = state["uncertainties_days"]
-    valid = np.isfinite(errors) & (errors > 0.0)
+    valid = finite_positive_mask(errors)
     residual = (observed[valid] - predicted[valid]) / errors[valid]
     return float(-0.5 * residual @ residual)
 
@@ -172,7 +172,7 @@ def run_example(output_root: Path | None = None, *, sample_count: int = 3000,
         "reference_h0": measurements["reference_h0"],
     }
     output_root = Path(output_root) if output_root is not None else Path(__file__).resolve().parent / "runs"
-    run_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8]
+    run_tag = utc_random_run_tag()
     run_directory = output_root / run_tag
     run_directory.mkdir(parents=True, exist_ok=False)
     chains, log_probability = sample_fixed_chains(
@@ -199,7 +199,7 @@ def run_example(output_root: Path | None = None, *, sample_count: int = 3000,
     log_likelihood = np.array([
         time_delay_log_likelihood([h0], state) for h0 in grid
     ])
-    density = np.exp(log_likelihood - np.max(log_likelihood))
+    density = exp_relative_to_max(log_likelihood)
     density /= np.trapezoid(density, grid)
     quantiles = np.quantile(samples, (0.16, 0.5, 0.84))
 

@@ -32,12 +32,12 @@ An optional neural mixture-density proposal suggests catalog births while the
 same transdimensional sampler and Hastings correction retain the posterior
 target.
 
-.. image:: ../examples/pcat_posterior_samples.gif
+.. image:: ../examples/pcat_posterior_samples_20261130_030916.gif
    :alt: Posterior samples for Gaussian mixtures, point sources, strong lenses, and spectral lines
    :width: 760px
    :align: center
 
-The animation shows nine changing inference views, including unbinned mixtures,
+The animation shows eight changing inference views, including unbinned mixtures,
 simulated gamma-ray point sources, a Roman/WFI outer lensing arc and compact
 inner counterimage of one extended source, observed JWST/MIRI line catalogs,
 radial velocities, transit timings, and stellar-flare photometry.

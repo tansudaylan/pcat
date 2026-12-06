@@ -10,6 +10,7 @@ from PIL import Image
 from pcat.diagnostics import (
     autocorrelation_time,
     binomial_wilson_interval,
+    catalog_count_probabilities,
     catalog_count_transitions,
     estimate_kl_divergence,
     gelman_rubin,
@@ -55,6 +56,7 @@ def _capture_figures(monkeypatch):
 @pytest.mark.parametrize('inherit', [False, True])
 def test_compatibility_plot_helpers_honor_background(tmp_path, monkeypatch, kind, typeplotback, inherit):
     from matplotlib.colors import to_rgba
+    from pcat.paths import prefix_visual_filename
     from tdpy.plotting import plot_background_colors, plot_style
 
     figures = _capture_figures(monkeypatch)
@@ -85,7 +87,7 @@ def test_compatibility_plot_helpers_honor_background(tmp_path, monkeypatch, kind
         assert axis.patches[0].get_edgecolor() == to_rgba(foreground)
     elif kind != 'plot_plot':
         assert axis.lines[0].get_color() == foreground
-    with Image.open(path + '.png') as image:
+    with Image.open(prefix_visual_filename(path) + '.png') as image:
         expected = tuple(int(channel * 255) for channel in to_rgba(background)[:3])
         assert image.convert('RGB').getpixel((0, 0)) == expected
 
@@ -136,7 +138,8 @@ def test_sample_restores_theme_after_initialization_failure(monkeypatch):
 
 
 @pytest.mark.parametrize('typeplotback', ['white', 'dark'])
-def test_posterior_convergence_plots_fixed_and_transdimensional_chains(tmp_path, typeplotback):
+@pytest.mark.parametrize('fully_unmasked', [False, True])
+def test_posterior_convergence_plots_fixed_and_transdimensional_chains(tmp_path, typeplotback, fully_unmasked):
     from tdpy.plotting import plot_style
 
     rng = np.random.default_rng(31)
@@ -146,6 +149,9 @@ def test_posterior_convergence_plots_fixed_and_transdimensional_chains(tmp_path,
         numbproc=2,
         numbsamp=120,
     )
+    if fully_unmasked:
+        state.listpostparagenrscalbase = np.ma.array(state.listpostparagenrscalbase, mask=False)
+        state.listpostnumbelem = np.ma.array(state.listpostnumbelem, mask=False)
 
     with plot_style(typeplotback):
         paths = plot_posterior_convergence(state, tmp_path, typefileplot="png")
@@ -161,6 +167,35 @@ def test_posterior_convergence_plots_fixed_and_transdimensional_chains(tmp_path,
             assert image.width > 200 and image.height > 200
             expected = (0, 0, 0) if typeplotback == 'dark' else (255, 255, 255)
             assert image.convert('RGB').getpixel((0, 0)) == expected
+
+
+@pytest.mark.parametrize('field', ['listpostparagenrscalbase', 'listpostnumbelem'])
+@pytest.mark.parametrize('kind', ['masked', 'complex'])
+def test_posterior_convergence_rejects_unusable_samples_before_writing(tmp_path, field, kind, monkeypatch):
+    from unittest.mock import Mock
+    from pcat import plotting
+    from tdpy.numerics import has_masked_or_complex_values
+
+    predicate = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setattr(plotting, 'has_masked_or_complex_values', predicate)
+    state = SimpleNamespace(listpostparagenrscalbase=np.arange(4.)[:, None],
+                            listpostnumbelem=np.array([[0], [1], [1], [0]]),
+                            numbproc=1, numbsamp=4)
+    values = getattr(state, field)
+    if kind == 'masked':
+        values = np.ma.array(values, mask=[[False], [True], [False], [False]])
+    else:
+        values = values.astype(complex)
+    setattr(state, field, values)
+    output = tmp_path / 'plots'
+
+    with pytest.raises(ValueError, match='unmasked and real'):
+        plot_posterior_convergence(state, output)
+    assert not output.exists()
+    checked = [call.args[0] for call in predicate.call_args_list]
+    assert len(checked) == (1 if field == 'listpostparagenrscalbase' else 2)
+    assert checked[0] is state.listpostparagenrscalbase
+    assert checked[-1] is values
 
 
 @pytest.mark.parametrize('typeplotback', ['white', 'dark'])
@@ -190,6 +225,40 @@ def test_catalog_transitions_do_not_cross_independent_chains():
     assert transitions.sum() == 4
     assert transitions[0, 0] == transitions[4, 4] == 2
     assert transitions[0, 4] == transitions[4, 0] == 0
+
+
+@pytest.mark.parametrize(
+    "counts, minlength, expected",
+    [
+        ([0, 2, 2, 3], 5, [0.25, 0.0, 0.5, 0.25, 0.0]),
+        (np.array([2, 0, 2]), 0, [1 / 3, 0.0, 2 / 3]),
+        (np.array([1, 1], dtype=np.uint8), 1, [0.0, 1.0]),
+    ],
+)
+def test_catalog_count_probabilities_matches_bincount(counts, minlength, expected):
+    result = catalog_count_probabilities(counts, minlength=minlength)
+
+    np.testing.assert_array_equal(result, expected)
+    assert result.sum() == 1.0
+
+
+@pytest.mark.parametrize(
+    "counts, minlength",
+    [
+        ([], 0),
+        ([0, -1], 0),
+        ([0.0, 1.0], 0),
+        ([True, False], 0),
+        ([[0, 1]], 0),
+        (np.ma.array([0, 1], mask=[False, True]), 0),
+        ([0, 1], -1),
+        ([0, 1], 1.5),
+        ([0, 1], True),
+    ],
+)
+def test_catalog_count_probabilities_rejects_invalid_inputs(counts, minlength):
+    with pytest.raises(ValueError):
+        catalog_count_probabilities(counts, minlength=minlength)
 
 
 def test_catalog_count_rhat_uses_sample_major_worker_order(monkeypatch, tmp_path):
@@ -442,6 +511,57 @@ def test_binomial_wilson_interval_preserves_integer_scalar_encodings(successes, 
         actual = binomial_wilson_interval(convert(successes), convert(trials), convert(1))
     assert actual == expected
     assert 0.0 <= actual[0] <= actual[1] <= 1.0
+
+
+@pytest.mark.parametrize(('successes', 'trials', 'z_score', 'expected_calls'), [
+    (1, 40, 1.96, 1), (20, 40, 1.0, 1), (0, 40, 1.0, 0),
+    (40, 40, 1.0, 0), (1, 40, 1e155, 0), (1, 1e160, 1.0, 0),
+])
+def test_binomial_wilson_delegates_only_ordinary_interior_cases(monkeypatch, successes, trials, z_score, expected_calls):
+    from unittest.mock import Mock
+    import pcat.diagnostics as diagnostics
+
+    shared = Mock(wraps=diagnostics.wilson_interval_from_fraction)
+    monkeypatch.setattr(diagnostics, 'wilson_interval_from_fraction', shared)
+    lower, upper = diagnostics.binomial_wilson_interval(successes, trials, z_score)
+    assert 0 <= lower <= upper <= 1
+    assert shared.call_count == expected_calls
+    if expected_calls:
+        shared.assert_called_once_with(successes / trials, int(trials), z_score)
+
+
+@pytest.mark.parametrize(('successes', 'trials', 'z_score'), [
+    (1, 40, 0.1), (20, 40, 1.0), (39, 40, 1.96), (42, 153, 3.0),
+])
+def test_binomial_wilson_interior_preserves_original_arithmetic(successes, trials, z_score):
+    fraction = successes / trials
+    z_squared = z_score**2
+    denominator = 1.0 + z_squared / trials
+    center = (fraction + z_squared / (2.0 * trials)) / denominator
+    half_width = z_score * np.sqrt(
+        fraction * (1.0 - fraction) / trials + z_squared / (4.0 * trials**2)
+    ) / denominator
+    assert binomial_wilson_interval(successes, trials, z_score) == (float(center - half_width), float(center + half_width))
+
+
+def test_binomial_wilson_uses_tdpy():
+    import subprocess
+    import sys
+
+    code = '''
+import tdpy.numerics
+assert callable(tdpy.numerics.wilson_interval_from_fraction)
+from pcat.diagnostics import binomial_wilson_interval
+import numpy as np
+fraction, trials, score = 0.25, 40, 1.96
+denominator = 1 + score**2 / trials
+center = (fraction + score**2 / (2 * trials)) / denominator
+half = score * np.sqrt(fraction * (1 - fraction) / trials + score**2 / (4 * trials**2)) / denominator
+assert binomial_wilson_interval(10, trials, score) == (float(center - half), float(center + half))
+assert binomial_wilson_interval(0, trials, score)[0] == 0.0
+'''
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize('trials', [1, 3, 5, 10, 40, 100])
@@ -1108,6 +1228,34 @@ def test_proposal_animation_uses_recorded_types_and_acceptance(tmp_path):
         assert animation.size[0] > 800
 
 
+@pytest.mark.parametrize('first_accepted', [False, True])
+def test_proposal_animation_uses_fixed_count_scale(tmp_path, first_accepted):
+    output_path = tmp_path / 'proposal_activity.gif'
+    assert _write_proposal_activity_animation([0, 1, 1, 1, 99, 99], [first_accepted] + [False] * 5,
+                                               ['First', 'Second'], str(output_path))
+    with Image.open(output_path) as animation:
+        animation.seek(0)
+        first = np.asarray(animation.convert('RGB'))[72, 190:651].copy()
+        animation.seek(5)
+        last = np.asarray(animation.convert('RGB'))[72, 190:651].copy()
+        second = np.asarray(animation.convert('RGB'))[112, 190:651].copy()
+    np.testing.assert_array_equal(first, last)
+    first_color = (42, 120, 190) if first_accepted else (190, 195, 202)
+    assert np.count_nonzero(np.all(first == first_color, axis=1)) == 154
+    assert np.count_nonzero(np.all(second == (190, 195, 202), axis=1)) == 461
+
+
+def test_proposal_animation_handles_no_valid_proposal_types(tmp_path):
+    output_path = tmp_path / 'proposal_activity.gif'
+    assert _write_proposal_activity_animation([-1, 99], [False, True], ['First'], str(output_path))
+    with Image.open(output_path) as animation:
+        assert animation.n_frames == 2
+        for index in range(animation.n_frames):
+            animation.seek(index)
+            row = np.asarray(animation.convert('RGB'))[72, 190:651]
+            assert np.all(row == (232, 235, 239))
+
+
 def test_candidate_residual_scale_contains_missed_observed_signal_and_stays_fixed():
     from pcat.main import _proposal_residual_limit
 
@@ -1116,6 +1264,34 @@ def test_candidate_residual_scale_contains_missed_observed_signal_and_stays_fixe
     limit = _proposal_residual_limit(state, data)
     assert limit >= float(data.max())
     assert _proposal_residual_limit(state, data) == limit
+
+
+@pytest.mark.parametrize('variance', [
+    [1., 4., np.nan, np.inf, 0., -1.],
+    [np.nan, np.inf, 0., -1., 0., np.nan],
+])
+def test_candidate_residual_scale_reuses_finite_positive_mask(variance, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.main as main
+    from tdpy.statistics import finite_positive_mask
+
+    data = np.array([1., 2., 3., 4., 5., 6.])
+    variance = np.asarray(variance)
+    originals = data.copy(), variance.copy()
+    monkeypatch.setattr(main, 'finite_positive_mask', lambda values: np.isfinite(values) & (values > 0.))
+    expected_state = SimpleNamespace(varidata=variance)
+    expected = main._proposal_residual_limit(expected_state, data)
+    shared = Mock(wraps=finite_positive_mask)
+    monkeypatch.setattr(main, 'finite_positive_mask', shared)
+    actual_state = SimpleNamespace(varidata=variance)
+    actual = main._proposal_residual_limit(actual_state, data)
+    assert actual == expected and type(actual) is type(expected)
+    shared.assert_called_once()
+    np.testing.assert_array_equal(shared.call_args.args[0], variance)
+    assert main._proposal_residual_limit(actual_state, data) == expected
+    shared.assert_called_once()
+    np.testing.assert_array_equal(data, originals[0])
+    np.testing.assert_equal(variance, originals[1])
 
 
 @pytest.mark.parametrize('typeplotback', ['white', 'dark'])
@@ -1418,6 +1594,38 @@ def test_single_population_legend_omits_redundant_index():
         _retr_population_legend_label(multiple_populations, 0, "Condensed")
         == "Condensed Population 0"
     )
+
+
+@pytest.mark.parametrize("theme", ["white", "dark"])
+def test_lens_map_legend_fits_figure_without_covering_map(monkeypatch, theme):
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from tdpy.plotting import plot_style
+
+    model = SimpleNamespace(numbpopl=1, indxpopl=[0], maxmpara=SimpleNamespace(numbelem=[1]),
+                            boollens=True, typeemishost="on", lablmodl="Model", colr="blue")
+    state = SimpleNamespace(fitt=model, indxrefr=[], typedata="simu",
+                            refr=SimpleNamespace(labl="Reference", colr="black"),
+                            anglfact=1, maxmgangdata=1, alphelem=1, mrkrlinewdth=1)
+    monkeypatch.setattr(pcat_main, "retr_colr", lambda *args: "red")
+    image = np.arange(16).reshape(4, 4)
+    with plot_style(theme):
+        figure, axis = plt.subplots(figsize=(4.5, 4.5))
+        plotted = axis.imshow(image)
+        pcat_main.make_legdmaps(state, "this", "fitt", axis)
+        figure.tight_layout()
+        canvas = FigureCanvasAgg(figure)
+        canvas.draw()
+        legend = axis.get_legend()
+        bounds = legend.get_window_extent(canvas.get_renderer())
+        assert bounds.x0 >= figure.bbox.x0 and bounds.x1 <= figure.bbox.x1
+        assert bounds.y0 >= figure.bbox.y0 and bounds.y1 <= figure.bbox.y1
+        assert not bounds.overlaps(axis.get_window_extent())
+        assert [text.get_text() for text in legend.get_texts()] == [
+            "Sample", "Model Source", "Model Lens Host", "Reference Source", "Reference Lens Host"
+        ]
+        np.testing.assert_array_equal(plotted.get_array(), image)
+        plt.close(figure)
 
 
 def test_gaussian_cluster_amplitude_index_uses_object_count():

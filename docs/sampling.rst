@@ -1,10 +1,111 @@
 Sampling, proposals, and convergence
 ====================================
 
-PCAT uses one Metropolis-Hastings sampler for inference within one model or over
+PCAT uses Metropolis-Hastings samplers for inference within one model or over
 a metamodel. A sweep selects a proposal, evaluates its candidate state, and
 accepts or rejects that candidate. The realized proposal type,
 acceptance probability, and accept/reject result are recorded for every sweep.
+
+For a custom-likelihood catalog, ``pcat.transdimensional.sample_catalog`` uses
+a Poisson count prior truncated to zero through ``maximum_components``.
+``count_prior_mean`` selects its untruncated mean; truncation changes the
+actual mean. This prior is distinct from the legacy sampler's
+``factpriodoff`` penalty, and neither choice is universally optimal. Choose and
+report the count assumptions for the application. Prior bounds and initial
+base values must be real and unmasked. The count-prior mean, proposal fraction,
+and catalog-move probability must also be real and unmasked.
+Likelihood callbacks must return unmasked real values, with negative infinity
+allowed for rejected proposals. The initial likelihood must be finite.
+
+To start a new chain from a retained state, pass the corresponding rows from
+``base_samples`` and ``catalog_samples`` as ``initial_base`` and
+``initial_catalog``. The latter is a two-dimensional array, including shape
+``(0, number_of_component_parameters)`` for an empty catalog. The caller must
+provide the same likelihood, prior and proposal settings and a fresh seed.
+This initializes a new random generator; it does not restore the previous RNG
+state, verify model identity, append samples, or resume the main PCAT sampler.
+The last retained sample can precede the final step when thinning is used.
+``pcat.sampling.continue_catalog`` accepts the prior result directly
+and checks its last retained log posterior against the supplied model before
+starting a separate segment. By default, continuation requires a fresh seed.
+Alternatively, run ``sample_catalog(..., capture_rng_state=True)`` and then
+call ``continue_catalog(..., seed=None, restore_rng=True)`` to restore the
+generator state saved at the last retained draw. Repeated restored segments
+capture their new endpoints automatically. PCG64, PCG64DXSM, MT19937, Philox,
+and SFC64 states are supported. Exact replay requires unchanged
+sampler settings, a compatible NumPy bit generator, and deterministic callbacks
+without unrecorded state; the saved endpoint check alone cannot verify these
+conditions. Pass ``append=True``
+to combine retained samples,
+catalogs, count traces, and proposal and acceptance counts with the earlier
+result. Earlier retained states must fit the supplied bounds and count limit,
+and every earlier step count must fit that limit.
+The returned ``segment_lengths`` records retained samples and steps for each
+segment. A prior step trace can extend beyond its last retained sample, so
+the trace is not necessarily continuous at a segment boundary. Different
+thinning choices can also give unevenly spaced retained samples; segment lengths
+do not record individual sample steps. Matching one endpoint does not establish
+that the model is unchanged. This standalone continuation does not restore
+callback state or resume the main PCAT sampler.
+
+The legacy main-sampler initialization option ``inittype='reco'`` requires its
+requested ``stat_<configuration>.h5`` state file. A missing file raises
+``FileNotFoundError`` instead of silently starting from a random state. Reading
+that file is initialization, not verified continuation of an earlier chain.
+
+Rejection ABC
+-------------
+
+``pcat.transdimensional.sample_catalog_abc`` provides a separate rejection
+approximate Bayesian computation sampler for simulators without a tractable
+likelihood. Supply a joint hierarchical prior as ``draw_prior(rng)``, returning
+a one-dimensional array of hyperparameters and a two-dimensional array with
+one row per catalog element. The number of rows may vary, while the number of
+hyperparameters and columns must remain fixed. Draw the element count and
+properties conditional on the hyperparameters when the model requires it.
+Prior arrays must be finite, real, and unmasked.
+
+The sampler calls ``simulate(base, catalog, rng)`` with copies of each prior
+draw, then evaluates ``distance(observed, simulated)``. It keeps draws whose
+finite, nonnegative distance is at most ``tolerance``. For example, this toy
+model uses a rate-dependent element count and a noisy sum as its observation:
+
+.. code-block:: python
+
+   import numpy as np
+   from pcat.transdimensional import sample_catalog_abc
+
+   def draw_prior(rng):
+     rate = rng.uniform(0.1, 3.0)
+     count = rng.poisson(rate)
+     return np.array([rate]), rng.exponential(1.0, size=(count, 1))
+
+   def simulate(base, catalog, rng):
+     return catalog.sum() + rng.normal(0.0, 0.2)
+
+   result = sample_catalog_abc(
+     1.0, draw_prior, simulate, lambda observed, simulated: abs(observed - simulated),
+     tolerance=0.1, number_samples=1000, maximum_proposals=100000, seed=7,
+   )
+   rates = result['base_samples'][:, 0]
+   counts = result['component_counts']
+
+The result also contains ``catalog_samples``, ``distances``, and the total
+``proposal_count``. Mixed numeric hyperparameter or distance types can produce
+an object array when ordinary NumPy promotion would lose integer precision. The
+sampler raises ``RuntimeError`` if the proposal budget
+is exhausted before collecting the requested samples. All callbacks should use
+the supplied generator for reproducible random draws and should not mutate the
+observed data. Retained draws are independent when the supplied prior and
+simulator generate independent draws.
+
+This procedure samples the prior weighted by the probability of falling within
+the chosen tolerance. With nonzero tolerance it generally approximates, rather
+than exactly samples, the posterior for the observed data. The distance,
+summary information, and tolerance determine that approximation. Check
+recovery on representative simulations and explore tolerance sensitivity before
+interpreting an application. This sampler is not integrated into PCAT's main
+Metropolis-Hastings pipeline and does not establish convergence of that pipeline.
 
 Proposal types
 --------------
@@ -228,7 +329,7 @@ show the Jacobian correction. Splitting parent amplitude ``F`` into ``r F`` and
 figure compares each valid proposal's acceptance probability while holding
 every other term fixed and removing only ``log|J|``. It uses the same proposals.
 
-.. figure:: ../examples/proposal_state_animation/visuals/jacobian_acceptance_effect.png
+.. figure:: ../examples/proposal_state_animation/visuals/jacobian_acceptance_effect_20261011_054710.png
   :alt: Split and merge acceptance changes from the Jacobian correction
   :width: 100%
   :align: center
@@ -244,12 +345,12 @@ contributes ``1/A``. Including both gives unit acceptance in either direction.
 Without the Jacobian, reverse jumps accept with probability ``1/A``, producing
 biased occupancy of the two parameterizations.
 
-.. figure:: ../examples/proposal_state_animation/visuals/parameterization_jacobian_jumps.gif
+.. figure:: ../examples/proposal_state_animation/visuals/parameterization_jacobian_jumps_20261011_140127.gif
   :alt: Same-dimensional jumps between linear and logarithmic amplitude parameterizations, with and without the Jacobian
   :width: 100%
   :align: center
 
-.. figure:: ../examples/proposal_profiling/visuals/proposal_acceptance_and_cost.png
+.. figure:: ../examples/proposal_profiling/visuals/proposal_acceptance_and_cost_20261108_233426.png
    :alt: Acceptance fraction and computational cost by PCAT proposal type
    :width: 100%
    :align: center
@@ -358,17 +459,17 @@ retained states, effective-sample performance, target-summary error, runtime,
 and the tempered likelihood schedule. Their results are illustrative and
 target-specific.
 
-.. figure:: ../examples/burn_in_strategies/visuals/burn_in_posterior_comparison.png
+.. figure:: ../examples/burn_in_strategies/visuals/burn_in_posterior_comparison_20261011_035955.png
   :alt: Posterior samples from fixed, adaptive, tempered, and Student-t strategies
   :width: 100%
   :align: center
 
-.. figure:: ../examples/burn_in_strategies/visuals/burn_in_performance_comparison.png
+.. figure:: ../examples/burn_in_strategies/visuals/burn_in_performance_comparison_20261011_035955.png
   :alt: Acceptance, effective sampling rate, target error, and runtime by strategy
   :width: 100%
   :align: center
 
-.. figure:: ../examples/burn_in_strategies/visuals/burn_in_temperature_schedule.png
+.. figure:: ../examples/burn_in_strategies/visuals/burn_in_temperature_schedule_20261011_035955.png
   :alt: Inverse likelihood temperature over fixed, adaptive, tempered, and Student-t runs
   :width: 85%
   :align: center
@@ -393,6 +494,10 @@ parameters, or modeled data pixels when no persistent element parameter is
 available. Inspect the values saved in ``gdatfinlpost`` and the convergence
 plots. Automatic stopping does not establish that the likelihood, model, or
 priors are scientifically adequate.
+
+Final scalar and persistent-parameter traces and histograms use distinct names
+that include the distribution, plot kind, and supplied run tag. Their format
+follows ``typefileplot``. A run tag without a timestamp remains untimestamped.
 
 With posterior plotting enabled, completed runs write separate figures under
 ``visuals/post/convergence/``. Fixed-parameter figures show per-worker traces,
@@ -428,9 +533,9 @@ Animations and saved diagnostics
 
 Set ``makeanim=True`` and ``numbswepplot`` so at least two chain frames are
 saved. With frame plotting enabled, PCAT writes the usual posterior animations
-from these retained chain states. It also writes ``proposal_activity.gif``,
+from these retained chain states. It also writes ``pcat_proposal_activity.gif``,
 which shows cumulative proposal attempts and acceptances, and
-``proposal_sequence.gif``, which labels each saved state frame with its sweep,
+``pcat_proposal_sequence.gif``, which labels each saved state frame with its sweep,
 proposal type, and acceptance result. The sequence animation uses the chosen
 frame interval and skips intervening sweeps. A rejected proposal remains
 represented by the retained chain state.
@@ -438,7 +543,7 @@ represented by the retained chain state.
 Set ``boolmakeanimprop=True`` to additionally write one candidate frame for
 every sweep of worker zero. PCAT renders the frame after evaluating the
 candidate and acceptance probability but before an accepted candidate replaces
-the current state. ``proposal_candidates.gif`` therefore shows accepted and
+the current state. ``pcat_proposal_candidates.gif`` therefore shows accepted and
 rejected candidates, including moves outside prior support. Each frame compares
 current and candidate predictions and unit-prior coordinates and reports the
 proposal type, acceptance probability, decision, log posterior values,

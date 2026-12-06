@@ -11,7 +11,46 @@ Pipeline demonstrations
 -----------------------
 
 ``chandra_point_source_catalog``
-   Compact Chandra-style point-source detection with simulated data.
+   Compact Chandra-style point-source detection with simulated data. Its
+   `notebook <https://github.com/tansudaylan/pcat/blob/master/examples/chandra_point_source_catalog/chandra_point_source_catalog.ipynb>`_
+   also compares two truncated-Poisson count priors using an unresolved
+   single-bin toy observation and an exact count posterior. Each PCAT result
+   uses one chain and does not establish convergence or a generally optimal prior.
+   An optional background-only Poisson image tests whether retained catalogs
+   include zero sources at two assumed source-flux floors. The example reports
+   count changes; an unchanged count does not demonstrate exploration.
+   A synthetic single-star fit also plots true expected versus posterior mean
+   counts for every pixel, with fixed or sampled PSF width. The source position
+   and count are fixed, and a single chain does not establish convergence.
+   A four-pixel toy image compares posterior mean counts for fixed source
+   counts of one, two, and three against a variable-count PCAT chain on the
+   same observations. The injected count is two, the fixed-count results use
+   exact position enumeration, and the background and source flux are known.
+   A pixel-count histogram analysis independently sums source occupancies and
+   compares its count posterior with PCAT and the full-image calculation for
+   this one-pixel-PSF toy. Identical pixel responses and uniformly distributed
+   sources make the exact histogram and image-count posteriors agree here.
+   An opt-in source-centered stacking comparison sums two independently
+   simulated, preselected 3-by-3 cutouts and compares a variable-count PCAT
+   catalog fit with the stacked-pixel posterior and numerical quadrature. Both
+   analyses use the same truncated Poisson count prior, known background,
+   uniform source-flux prior and fixed Gaussian PSF. The injected sources have
+   distinct fluxes, and flux outside each cutout is excluded. The example omits
+   selection effects and overlapping cutouts; its short single chain demonstrates
+   execution rather than convergence. The helper also supports fixed source flux
+   and a one-pixel PSF.
+
+``eht_visibility``
+   The `EHT visibility notebook <https://github.com/tansudaylan/pcat/blob/master/examples/eht_visibility/eht_visibility.ipynb>`_
+   fits a thin circular ring to one public 2017 EHT visibility-amplitude table
+   each for M87* and Sgr A*. It uses independent Rice errors and ignores station
+   gains, scattering, variability, and finite ring width. A checked Sgr A* run
+   produced disagreeing chains; these illustrative fits do not establish
+   convergence or measure black-hole properties. A coarse likelihood profile
+   also shows that both checked M87* chains missed a higher-likelihood region
+   despite near-one R-hat. The profile maximizes over flux and is not a
+   marginalized posterior. The notebook requires network access to the EHT
+   collaboration's public data release.
 
 ``gaussian_mixture_catalog``
    Two-dimensional variable-width Gaussian-mixture inference with genuine
@@ -26,6 +65,11 @@ Pipeline demonstrations
    PCAT fits a sinusoidal timing perturbation to 24 individually simulated
    mid-transit times. Its notebook reads the timing posterior and displays
    the sampled model against the simulated timing residuals.
+
+``differential_rotation``
+   A synthetic two-spot light curve fits equatorial period and shear with fixed
+   spot latitudes and shapes. Short chains do not establish convergence or
+   measure differential rotation from observed stars.
 
 ``neural_proposal_efficiency``
    Compares prior, data-informed, and neural birth proposals on held-out
@@ -88,6 +132,21 @@ Pipeline demonstrations
 ``simulated_hst_strong_lens``
    Hubble Space Telescope Wide Field Camera 3 image inference with lens mass,
    foreground lens-galaxy emission, source emission, and lensed emission.
+   The current notebook fits source-plane clumps behind a fixed lens using a
+   synthetic Poisson image. It compares the data, a retained model, residuals
+   and source-count fractions from four chains, with a fixed PSF and clump width.
+   An opt-in joint catalog also samples clumps and dark-matter subhalos modeled
+   as cored point masses and displays per-chain count fractions and R-hat values
+   for both populations. Its macro
+   lens, PSF, clump width and subhalo core size are fixed. In a checked
+   four-chain run of 120,000 steps per chain, count R-hat was 1.004 for clumps
+   and 1.000 for subhalos. Aggregate flux, subhalo strength and background
+   R-hat values were below 1.002. These checks do not establish convergence of
+   individual positions.
+   A historical two-population run also sampled cored subhalos and reported
+   count R-hat values of 2.882 for clumps and 1.015 for subhalos. The clump
+   counts disagreed across chains; the current short chains also require a
+   convergence assessment.
 
    .. code-block:: bash
 
@@ -114,6 +173,12 @@ Run the maintained local smoke suite with:
 
    python examples/run_all_examples.py
 
+The runner saves a new tagged posterior collage and stops before starting if a
+fixed example output path already exists. It does not remove earlier outputs. Some examples still
+use fixed paths, so the batch runner cannot yet create a fresh run alongside all
+existing results. Individual examples can use separate output locations where
+they support them.
+
 The suite runs the compact image and publication-inspired simulations, the
 stellar-flare and Voigt smoke configurations, an unbinned Gaussian mixture,
 simulated Roman strong-lens posterior images, simulated radial-velocity and
@@ -121,17 +186,20 @@ transit-timing series, the public JWST/MIRI spectrum, the proposal profiler,
 and the sampler comparison. The JWST example may retrieve public MAST data.
 Notebooks requiring authenticated services or interactive inspection are excluded.
 
-Eight changing inference views are synchronized with a static PCAT logo panel. Each data
-view starts from a nonempty catalog, follows burn-in for the first third of the
-animation, and shows posterior samples for the remaining two thirds. The views
+Eight changing inference views accompany a static PCAT logo panel. Their independently
+recorded sequences share a display timeline, so sampling stages need not coincide. The
+JWST spectrum shows an initial draw, burn-in and posterior states from a 400-sweep pilot;
+this short run does not establish convergence. The views
 show an unbinned Gaussian mixture, point sources in a simulated Daylan et al.
 (2017) Fermi-LAT northern Galactic cap, the observed JWST/MIRI NGC 7027
 spectral fit, a stellar light curve with a variable number of rotating
 starspots, simulated Roman/WFI lensed arcs, stellar flares, radial velocities,
 and transit times. Time-series and spectral axes remain fixed. The GIF uses one
-shared color palette.
+shared color palette. The unbinned mixture example saves timestamped posterior
+arrays in ``data/`` and frames in ``visuals/``. Its frame manifest records hashes
+so the collage uses a single run without replacing earlier frames.
 
-.. image:: ../examples/pcat_posterior_samples.gif
+.. image:: ../examples/pcat_posterior_samples_20261130_030916.gif
    :alt: Eight changing PCAT inference views and the centered PCAT logo
    :width: 760px
    :align: center
@@ -165,6 +233,12 @@ Publication and instrument examples
 
       python examples/voigt_spectral_line_catalog/voigt_spectral_line_catalog.py --configuration nomi
 
+``fire_quasar_spectrum``
+   An exploratory variable-component fit to the published Magellan/FIRE
+   spectrum of J0020-3653. The notebook downloads the attributed public data
+   and uses a short single chain. The fitted Gaussian components are descriptive,
+   the line-spread function is not modeled, and convergence is not established.
+
 ``jwst_miri_ngc7027_line_catalog``
    Transdimensional Voigt-line catalog for the public James Webb Space Telescope
    (JWST) MIRI Medium Resolution Spectrometer spectrum of NGC 7027 from program
@@ -179,7 +253,9 @@ Publication and instrument examples
    New chains and summary figures use timestamped names. Existing native and
    legacy runs are preserved. Replot a saved chain with ``--skip-sampling`` and
    ``--run-name``. This leaves its input cubes untouched and reads the sampling
-   settings from the stored posterior.
+   settings from the stored posterior. New chains record 24 model snapshots,
+   including the initial draw, burn-in, and posterior samples. Older chains
+   without snapshots render retained posterior draws instead.
 
    The run ``jwst_miri_ngc7027_line_catalog_20261025_173152`` used one
    1,200-sweep chain on 294 spectral bins and retained 24 catalogs. The FITS
@@ -227,16 +303,16 @@ Publication and instrument examples
       python examples/variable_number_exoplanets_radial_velocity/variable_number_exoplanets_radial_velocity.py --numbswep 100000
       python examples/variable_number_exoplanets_radial_velocity/variable_number_exoplanets_radial_velocity.py --smoke
 
-   .. image:: ../examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_count_posterior.png
+   .. image:: ../examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_count_posterior_20261001_182239.png
       :alt: Posterior probability for the number of simulated planets
       :width: 520px
       :align: center
 
-   .. image:: ../examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_phase_folded.png
+   .. image:: ../examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_phase_folded_20261001_182239.png
       :alt: Phase-folded radial velocities and PCAT posterior models for each planet
       :width: 720px
 
-   .. image:: ../examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_catalog_samples.png
+   .. image:: ../examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_catalog_samples_20261001_182239.png
       :alt: Period and semi-amplitude samples across the PCAT planet catalogs
       :width: 720px
       :align: center
@@ -250,17 +326,17 @@ Publication and instrument examples
 
       python examples/variable_number_stellar_flares/variable_number_stellar_flares.py --smoke
 
-   .. image:: ../examples/variable_number_stellar_flares/visuals/variable_number_stellar_flares_light_curve_fit.png
+   .. image:: ../examples/variable_number_stellar_flares/visuals/variable_number_stellar_flares_light_curve_fit_20261001_181148.png
       :alt: Simulated photometry, PCAT flare model, and standardized residuals
       :width: 720px
       :align: center
 
-   .. image:: ../examples/variable_number_stellar_flares/visuals/variable_number_stellar_flares_catalog_samples.png
+   .. image:: ../examples/variable_number_stellar_flares/visuals/variable_number_stellar_flares_catalog_samples_20261001_181148.png
       :alt: Posterior samples of flare peak times and excess counts
       :width: 720px
       :align: center
 
-   .. image:: ../examples/variable_number_stellar_flares/visuals/variable_number_stellar_flares_count_posterior.png
+   .. image:: ../examples/variable_number_stellar_flares/visuals/variable_number_stellar_flares_count_posterior_20261001_181148.png
       :alt: Posterior probability for the number of simulated stellar flares
       :width: 520px
       :align: center
@@ -268,7 +344,9 @@ Publication and instrument examples
 ``variable_number_stellar_spots``
    Simulated rotating-star photometry with three injected dark spots. PCAT fits
    a zero-to-five-spot catalog using a fixed 3.2-day rotation period while
-   sampling each spot's phase, depth, and width.
+   sampling each spot's phase, depth, and width. Each run stores its inputs and
+   sampler output under a fresh timestamped ``data/spot_runs/`` directory;
+   the example does not remove earlier sampler results.
 
    .. code-block:: bash
 
@@ -282,7 +360,7 @@ Publication and instrument examples
 
       python examples/roman_strong_lens_perturber_catalog/roman_strong_lens_perturber_catalog.py
 
-   .. image:: ../examples/roman_strong_lens_perturber_catalog/visuals/roman_strong_lens_perturber_catalog.png
+   .. image:: ../examples/roman_strong_lens_perturber_catalog/visuals/roman_strong_lens_perturber_catalog_20260930_183720.png
       :alt: Simulated Roman strong-lens images, residual, and catalog posterior
       :width: 720px
       :align: center
@@ -304,7 +382,7 @@ Publication and instrument examples
 
       python examples/mejiro_roman_strong_lens/mejiro_roman_strong_lens.py
 
-   .. image:: ../examples/mejiro_roman_strong_lens/visuals/mejiro_roman_lens_image_fit.png
+   .. image:: ../examples/mejiro_roman_strong_lens/visuals/mejiro_roman_lens_image_fit_20261001_192406.png
       :alt: mejiro Roman exposure, PCAT median model, and standardized residual
       :width: 720px
       :align: center
@@ -323,6 +401,16 @@ Publication and instrument examples
       :alt: Posterior offsets from injected lens parameters for correct and 30 percent wider PSFs
       :width: 720px
       :align: center
+
+``mejiro_time_delay_cosmography``
+   A Mejiro strong lens with a lensed supernova supplies four relative time
+   delays. PCAT samples the Hubble constant while holding the lens model,
+   lens and source redshifts, and matter density fixed. The notebook exposes
+   the posterior and plots its comparison with the numerical likelihood grid.
+
+   .. code-block:: bash
+
+      python examples/mejiro_time_delay_cosmography/mejiro_time_delay_cosmography.py --smoke
 
 ``mismodeling_flare_catalog``
    Four flares with a fast rise and exponential decay (FRED) are injected into
@@ -399,7 +487,7 @@ Analysis utilities
 
       python examples/image_forward_model/image_forward_model.py --typefileplot png
 
-   .. image:: ../examples/image_forward_model/visuals/pcat_image_forward_model.png
+   .. image:: ../examples/image_forward_model/visuals/pcat_image_forward_model_20261011_042013.png
       :alt: Simulated source scene, normalized Gaussian PSF, and predicted detector image
       :width: 720px
       :align: center
@@ -504,20 +592,20 @@ Analysis utilities
 
       python examples/proposal_state_animation/proposal_state_animation.py --numbswep 120
 
-   The native trace files are ``proposal_sequence.gif`` and
-   ``proposal_candidates.gif``. The example preserves each run and places
+   The native trace files are ``pcat_proposal_sequence.gif`` and
+   ``pcat_proposal_candidates.gif``. The example preserves each run and places
    timestamped copies directly in its ``visuals/`` directory. The displayed
    120-sweep integration run accepted 25 proposals and rejected 95 while
    exercising all six move families. Its retained sequence has 16 frames and
    its candidate sequence has 120. Fixed monospaced headers and data-based
    residual ranges keep text steady and early discrepancies visible.
 
-   .. image:: ../examples/proposal_state_animation/visuals/proposal_sequence_20261025_181311.gif
+   .. image:: ../visuals/pcat_proposal_sequence_20261025_181311.gif
       :alt: Retained PCAT chain states after burn-in at the configured plotting cadence
       :width: 720px
       :align: center
 
-   .. image:: ../examples/proposal_state_animation/visuals/proposal_candidates_20261025_181311.gif
+   .. image:: ../visuals/pcat_proposal_candidates_20261025_181311.gif
       :alt: Every current and proposed PCAT state, including rejected proposals
       :width: 720px
       :align: center
@@ -547,14 +635,40 @@ Analysis utilities
    Seeded completeness, purity, and false-discovery rate calculation for
    coordinate-and-value catalog matching across association radii. Pergamon
    computes completeness over reference sources and false-discovery rate over
-   recovered target candidates; install Pergamon in the same environment.
+   matched target candidates when all its metrics are defined; install Pergamon
+   in the same environment. Single-class cases use the corresponding direct
+   fraction. Purity and false-discovery rate are undefined when no targets
+   match, and completeness is undefined when there are no reference sources.
+   A target is classified by its simulated genuine or contaminant label; this
+   many-to-many match does not establish that a genuine target was paired with
+   its original source. The example also retains the simulated source identity
+   and compares nearest-first one-to-one links. Correct-link completeness counts
+   correctly paired reference sources; incorrect-link FDR is the fraction of
+   selected links with the wrong identity. These are distinct from the original
+   nearby-source and contaminant-target rates. The first figure predates the
+   identity comparison; the second shows both sets of rates.
+   An optional density comparison draws independent simulated catalogs at each
+   source count. Detection precision counts correct links among all detections,
+   including unmatched detections in the denominator; recall counts correct
+   links among all true sources. Error bars show the standard deviation across
+   seeded realizations. Each realization uses 24 contaminants regardless of
+   source count, so contaminant fraction varies across the comparison. This
+   tests catalog association, not PCAT inference or sampler convergence. The
+   figure has matching NPZ arrays and JSON settings, including the seed entropy
+   and NumPy version. Existing outputs are not overwritten.
 
    .. code-block:: bash
 
       python examples/catalog_association_completeness_purity/catalog_association_completeness_purity.py
+      python examples/catalog_association_completeness_purity/catalog_association_completeness_purity.py --density
 
    .. image:: ../examples/catalog_association_completeness_purity/visuals/catalog_association_completeness_purity.png
       :alt: Catalog completeness, purity, and false-discovery rate across association radii
+      :width: 640px
+      :align: center
+
+   .. image:: ../examples/catalog_association_completeness_purity/visuals/catalog_association_identity_20261124_092327_483464.png
+      :alt: Proximity and correct-link completeness, purity, and false-discovery rates for synthetic catalogs
       :width: 640px
       :align: center
 

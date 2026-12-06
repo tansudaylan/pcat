@@ -3,6 +3,7 @@
 from tdpy.verbosity import print
 
 from contextlib import nullcontext
+import math
 import os
 from pathlib import Path
 import pickle
@@ -15,6 +16,8 @@ import numpy as np
 import pandas as pd
 import scipy.stats
 from tdpy.numerics import has_masked_or_complex_values
+from tdpy.serialization import write_pickle
+from tdpy.statistics import percentile_triplet, sum_squared_normalized_residuals
 from tdpy.util import cdfn_gaus, cdfn_logt, cdfn_self, icdf_gaus, icdf_logt, icdf_self, retr_axis
 from tdpy.verbosity import tqdm
 
@@ -22,6 +25,17 @@ from .diagnostics import estimate_evidence
 
 
 _callback_cache = {}
+
+
+def _legacy_likelihood_value(state, log_likelihood, log_prior, scales, means, stdvs, values):
+    result = log_likelihood(values, state)
+    if log_prior is not None:
+        if np.ndim(result) > 0:
+            result = np.sum(result)
+        result = result + log_prior(values, state)
+        gaussian = np.asarray(scales) == 'gaus'
+        result = result + 0.5 * sum_squared_normalized_residuals(values[gaussian] - means[gaussian], stdvs[gaussian])
+    return result
 
 
 def _legacy_likelihood(gdat, strgmodl, values):
@@ -32,13 +46,8 @@ def _legacy_likelihood(gdat, strgmodl, values):
             _callback_cache.pop(next(iter(_callback_cache)))
         _callback_cache[key] = (payload, cloudpickle.loads(payload))
     state, log_likelihood, log_prior = _callback_cache[key][1]
-    result = log_likelihood(values, state)
-    if log_prior is not None:
-        result += log_prior(values, state)
-        gaussian = np.asarray(gdat.legacy_scalpara) == 'gaus'
-        result += 0.5 * np.sum(((values[gaussian] - gdat.legacy_mean[gaussian]) /
-                                gdat.legacy_stdv[gaussian]) ** 2)
-    return result
+    return _legacy_likelihood_value(state, log_likelihood, log_prior, gdat.legacy_scalpara,
+                                    gdat.legacy_mean, gdat.legacy_stdv, values)
 
 
 def sample_fixed(**kwargs):
@@ -54,19 +63,29 @@ def sample_fixed_chains(state, log_likelihood, log_prior, names, scales, minima,
                         evidence_samples=4000, seed=None, return_state=False, **dictpcat):
     """Return PCAT chains in legacy walker-first order, with optional evidence.
 
-    ``initial=None`` starts every chain from a random draw from the prior.
+    ``initial=None`` uses the sampler's prior initialization.
     ``return_state=True`` appends the final PCAT state, which holds the
     animation snapshots requested with ``numbframanim``. Extra keyword
     arguments, e.g. booladaptstdp, are passed to PCAT.
     The returned draw axis follows retained samples, which can be shorter
     than requested when convergence-based stopping is enabled.
     ``seed`` sets the native ``typeseed`` unless that option is supplied explicitly.
+    When ``initial`` has one row per chain, each worker starts from its own
+    row. Other row counts use their mean as a shared start. These are new runs,
+    not restored random-number or adaptation states.
     """
     if estimate_log_evidence and log_prior is not None:
         raise ValueError('Evidence needs a normalized prior; custom priors require a density and sampler.')
     means = np.zeros(len(names)) if means is None else np.asarray(means)
     stdvs = np.ones(len(names)) if stdvs is None else np.asarray(stdvs)
     prior_types = tuple('self' if scale == 'logt' else scale for scale in scales)
+    if initial is not None and np.shape(initial) == (chain_count, len(names)) and chain_count > 1:
+        if has_masked_or_complex_values(initial):
+            raise ValueError('Chain initial values must contain unmasked real numbers')
+        initial_array = np.asarray(initial)
+        if initial_array.dtype.kind not in 'iuf' or not np.isfinite(initial_array).all():
+            raise ValueError('Chain initial values must contain finite real numbers')
+        dictpcat['_fixed_initial_by_chain'] = initial_array.copy()
     if seed is not None:
         dictpcat.setdefault('typeseed', seed)
         native_seed = dictpcat['typeseed']
@@ -103,6 +122,93 @@ def sample_fixed_chains(state, log_likelihood, log_prior, names, scales, minima,
         if return_state:
             outputs += (result,)
     return outputs
+
+
+def continue_fixed_chains(previous, state, log_likelihood, log_prior, names, scales,
+                          minima, maxima, means, stdvs, sample_count, *, seed,
+                          pathbase=None, typeverb=0, **dictpcat):
+    """Append new fixed-kernel draws to the arrays returned by sample_fixed_chains.
+
+    Callers must supply the same posterior model and a fresh seed. This starts
+    new workers from the last retained values and does not restore RNG or
+    adaptation state. Saved endpoint log posteriors are checked, but matching
+    them does not establish model identity. Prior draws are left unchanged.
+    """
+    if not isinstance(previous, (tuple, list)) or len(previous) != 2:
+        raise ValueError('previous must be the chain and log-posterior pair')
+    if any(has_masked_or_complex_values(value) for value in previous):
+        raise ValueError('Previous chains must contain unmasked real values')
+    chain, logprob = (np.asarray(value) for value in previous)
+    if (chain.ndim != 3 or chain.shape[0] < 1 or chain.shape[1] < 1
+            or chain.shape[2] != len(names) or logprob.shape != chain.shape[:2]
+            or chain.dtype.kind != 'f' or logprob.dtype.kind != 'f'
+            or not np.isfinite(chain).all() or not np.isfinite(logprob).all()):
+        raise ValueError('Previous chains and log posteriors must be finite aligned floating arrays')
+    if (isinstance(sample_count, (bool, np.bool_)) or not isinstance(sample_count, (int, np.integer))
+            or sample_count < 1):
+        raise ValueError('sample_count must be a positive integer')
+    if (isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer))
+            or not 0 <= seed <= 2 ** 32 - chain.shape[0]):
+        raise ValueError('seed and worker offsets must fit within the NumPy seed range')
+    if len(scales) != len(names):
+        raise ValueError('Chain initial values require one prior scale per parameter')
+    if any(has_masked_or_complex_values(value) for value in (minima, maxima, means, stdvs)):
+        raise ValueError('Chain initial values require unmasked real prior parameters')
+    lower = np.asarray(minima)
+    upper = np.asarray(maxima)
+    prior_means = np.zeros(len(names)) if means is None else np.asarray(means)
+    prior_stdvs = np.ones(len(names)) if stdvs is None else np.asarray(stdvs)
+    if any(values.shape != (len(names),) or values.dtype.kind not in 'iuf'
+           for values in (lower, upper, prior_means, prior_stdvs)):
+        raise ValueError('Chain initial values require one set of prior parameters per parameter')
+    for index, scale in enumerate(scales):
+        if scale in ('self', 'logt'):
+            if not np.isfinite(lower[index]) or not np.isfinite(upper[index]) or lower[index] >= upper[index]:
+                raise ValueError('Chain initial values require finite increasing uniform prior bounds')
+            with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+                unit = cdfn_self(chain[:, -1, index], lower[index], upper[index])
+        elif scale == 'gaus':
+            if not np.isfinite(prior_means[index]) or not np.isfinite(prior_stdvs[index]) or prior_stdvs[index] <= 0:
+                raise ValueError('Chain initial values require a finite Gaussian mean and positive standard deviation')
+            with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+                unit = cdfn_gaus(chain[:, -1, index], prior_means[index], prior_stdvs[index])
+        else:
+            raise ValueError('Chain initial values require supported prior scales')
+        if not np.isfinite(unit).all() or np.any((unit <= 0.) | (unit >= 1.)):
+            raise ValueError('Chain initial values must map strictly inside the prior support')
+    if any(name in dictpcat for name in ('typeseed', 'return_state', 'estimate_log_evidence')):
+        raise ValueError('Continuation does not accept a seed override, state return, or evidence estimation')
+    if dictpcat.get('booladaptstdp', False) is not False:
+        raise ValueError('Continuation requires fixed proposal scales')
+    if dictpcat.get('boolseedchan', True) is not True:
+        raise ValueError('Continuation requires independently seeded workers')
+    payload = cloudpickle.dumps((state, log_likelihood, log_prior))
+    for endpoint, saved in zip(chain[:, -1, :], logprob[:, -1]):
+        check_state, check_likelihood, check_prior = cloudpickle.loads(payload)
+        evaluated = _legacy_likelihood_value(
+            check_state, check_likelihood, check_prior, scales, prior_means, prior_stdvs, endpoint.copy(),
+        )
+        if has_masked_or_complex_values(evaluated):
+            raise ValueError('The supplied model must reproduce each saved log posterior')
+        evaluated = np.atleast_1d(evaluated).astype(float)
+        with np.errstate(over='ignore', invalid='ignore'):
+            calculated = float(np.sum(evaluated))
+        saved_float = float(saved)
+        if not math.isfinite(calculated) or not math.isfinite(saved_float):
+            raise ValueError('The supplied model must reproduce each saved log posterior')
+        tolerance = max(1.e-12, 8. * math.ulp(max(abs(calculated), abs(saved_float))))
+        with np.errstate(over='ignore', invalid='ignore'):
+            difference = abs(np.longdouble(calculated) - np.longdouble(saved))
+        if difference > tolerance:
+            raise ValueError('The supplied model does not reproduce a saved log posterior')
+    dictpcat['booladaptstdp'] = False
+    dictpcat['_fixed_initial_by_chain'] = chain[:, -1, :].copy()
+    new_chain, new_logprob = sample_fixed_chains(
+        state, log_likelihood, log_prior, names, scales, minima, maxima,
+        means, stdvs, chain[:, -1, :].copy(), chain.shape[0], int(sample_count), 0,
+        pathbase=pathbase, typeverb=typeverb, seed=int(seed), **dictpcat,
+    )
+    return np.concatenate((chain, new_chain), axis=1), np.concatenate((logprob, new_logprob), axis=1)
 
 
 def _allesfitter_likelihood(values, datadir):
@@ -633,13 +739,12 @@ def sample_posterior( \
             print('Writing the posterior to %s...' % pathpost)
             arry = np.empty((numbparapost, 3))
             arry[:, 0] = np.median(listparatotl, 0)
-            arry[:, 1] = np.percentile(listparatotl, 84., axis=0) - arry[:, 0]
-            arry[:, 2] = arry[:, 0] - np.percentile(listparatotl, 16., axis=0)
+            lowr, _, uppr = percentile_triplet(listparatotl, axis=0)
+            arry[:, 1] = uppr - arry[:, 0]
+            arry[:, 2] = arry[:, 0] - lowr
             np.savetxt(pathpost, arry, delimiter=',')
             
-            print('Writing the posterior derived variables to %s...' % pathpickderi)
-            with open(pathpickderi, 'wb') as objtfile:
-                pickle.dump(dictvarbderi, objtfile, protocol=pickle.HIGHEST_PROTOCOL)
+            write_pickle(pathpickderi, dictvarbderi, protocol=pickle.HIGHEST_PROTOCOL)
 
 
         dictsamp = dict()

@@ -13,7 +13,7 @@ import numpy as np
 # scipy
 import scipy as sp
 import scipy.interpolate
-from scipy.special import erfinv, erf, logsumexp
+from scipy.special import erfinv, erf
 from scipy.stats import poisson as pss
 import scipy.fftpack
 import scipy.sparse
@@ -36,7 +36,8 @@ from collections import deque
 from copy import deepcopy
 from pathlib import Path
 from .likelihood import poisson_log_likelihood
-from .psf import CubicSubpixelPSF
+from .psf import CubicSubpixelPSF, FieldDependentPSF, _gaussian_sigma_approx
+from .proposals import normalize_log_weights
 
 # utilities
 import os, time, sys, glob, fnmatch, inspect, traceback, functools, shutil, re
@@ -65,14 +66,26 @@ import h5py
 # tdpy
 import tdpy
 import tdpy.util as tdpy_util
+from tdpy.angles import arcseconds_per_radian
 from tdpy.paths import make_directory, make_symlink, open_narr
+from tdpy.serialization import dump_pickle
+from tdpy.grids import unit_interval_midpoints
+from tdpy.numerics import arithmetic_midpoint, has_masked_or_complex_values, logmeanexp, logpdf_gaus
+from tdpy.statistics import finite_positive_mask, finite_values_mask, median_spacing, standard_gaussian_integral, sum_log_density, sum_of_products, sum_of_squares, sum_squared_residuals_over_variance, uncertainty_from_inverse_variance
+from tdpy.astro import rounded_parsec_cm
+from tdpy.quadrature import quadrature_components
+
+from tdpy.numerics import bin_centers_from_edges
+from tdpy.numerics import quadrature_sum
 from tdpy.spectral import evaluate_continuum_spectrum
 from tdpy.util import summgene
-from .paths import get_repository_path, get_visuals_path
+from .paths import get_repository_path, get_visuals_path, prefix_visual_filename
 
 from .plotting import _pad_animation_text, histogram_frame_limits, plot_grid as plot_grid_native
 from .spectral import apply_gaussian_resolving_power, apply_line_spread_function, evaluate_line_profile, spectral_profile_parameters
 from .time_series import (
+    FLARE_PROFILE_PARAMETERS,
+    ROTATING_SPOT_PARAMETERS,
     evaluate_flare_profile,
     evaluate_rotating_spot_profile,
     flare_profile_parameters,
@@ -186,6 +199,7 @@ class _PCATMCMCCompat(object):
 
     @staticmethod
     def _path_with_ext(path, typefileplot='pdf'):
+        path = prefix_visual_filename(path)
         root, extn = os.path.splitext(path)
         if extn in ['.pdf', '.png', '.jpg', '.jpeg', '.svg']:
             return path
@@ -415,6 +429,29 @@ def _retr_adapted_proposal_scale(scale, accepted, count, target=0.44):
     return min(float(scale) * np.exp(gain * (float(accepted) - target)), 1.)
 
 
+def _update_burn_covariance(count, mean, sum_products, values):
+    count += 1
+    difference = values - mean
+    mean = mean + difference / count
+    sum_products = sum_products + np.outer(difference, values - mean)
+    return count, mean, sum_products
+
+
+def _plot_burn_in_covariance(covariance, labels, output_path, typefileplot):
+    figure, axis = plt.subplots(figsize=(7, 6), constrained_layout=True)
+    maximum = np.max(np.abs(covariance))
+    if maximum == 0:
+        maximum = 1.
+    image = axis.imshow(covariance, cmap='RdBu_r', vmin=-maximum, vmax=maximum)
+    if len(labels) <= 16:
+        axis.set_xticks(np.arange(len(labels)), labels, rotation=45, ha='right')
+        axis.set_yticks(np.arange(len(labels)), labels)
+    axis.set(xlabel='Base parameter', ylabel='Base parameter', title='Burn-in sample covariance')
+    axis.grid(False)
+    figure.colorbar(image, ax=axis, label='Unit-parameter covariance')
+    return tdpy.save_figure(figure, output_path, typefileplot=typefileplot, close_figure=True)
+
+
 def _retr_burn_inverse_temperature(sweep, burn_count, tempered_fraction=0.75, enabled=False):
     """Return the likelihood inverse temperature for one burn-in sweep."""
     if not enabled or burn_count <= 0:
@@ -437,6 +474,10 @@ def _retr_tempered_log_target_difference(current, candidate, inverse_temperature
         candidate.lpritotl - current.lpritotl
         + inverse_temperature * (candidate.lliktotl - current.lliktotl)
     )
+
+
+def _accept_proposal(probability):
+    return np.random.rand() < probability
 
 
 def _retr_posterior_summary_channels(gdatfinl, gdatmodi, strgpdfn):
@@ -510,6 +551,231 @@ def _plot_mcmc_log_probabilities(gdat, strgpdfn):
         axes[0].set_title('Recorded snapshots of chain 1')
     axes[-1].set_xlabel('MCMC sweep index')
     path = os.path.join(getattr(gdat, 'path' + strgpdfn + 'finl'), 'mcmc_log_probabilities')
+    return tdpy.save_figure(figure, path, typefileplot=gdat.typefileplot, close_figure=True)
+
+
+def _plot_mcmc_likelihood_changes(gdat, strgpdfn):
+    """Plot changes between consecutive recorded likelihoods within each chain."""
+    history = getattr(gdat, 'list' + strgpdfn + 'logprob', None)
+    if history is None:
+        return None
+    if has_masked_or_complex_values(history):
+        raise ValueError('Recorded log probabilities must be unmasked and real.')
+    history = np.asarray(history, dtype=float)
+    chain_count = int(getattr(gdat, 'numbproc', 1))
+    if chain_count < 1 or history.ndim < 2 or history.shape[-1] != 3 or history.size % (3 * chain_count):
+        raise ValueError('Recorded log probabilities must contain three values per sweep and chain.')
+    history = history.reshape(-1, chain_count, 3)
+    if history.shape[0] < 2:
+        return None
+    with np.errstate(invalid='ignore', over='ignore'):
+        changes = np.diff(history[:, :, 0], axis=0)
+    finite = changes[np.isfinite(changes)]
+    if finite.size == 0:
+        return None
+    figure, axes = plt.subplots(2, 1, figsize=(9, 6), constrained_layout=True)
+    for chain in range(chain_count):
+        axes[0].plot(np.arange(1, history.shape[0]), changes[:, chain], '.', markersize=2,
+                     label='Chain %d' % (chain + 1))
+    axes[0].axvline(gdat.numbburn, color='black', linestyle='--', label='End of burn-in')
+    axes[0].set(xlabel='MCMC sweep index', ylabel='Change in log likelihood [nat]')
+    if chain_count > 1:
+        axes[0].legend(fancybox=True, framealpha=1.)
+    axes[1].hist(finite, bins=50, color='black')
+    axes[1].set(xlabel='Change in log likelihood [nat]', ylabel='Finite step count')
+    for axis in axes:
+        axis.grid(False)
+    path = os.path.join(getattr(gdat, 'path' + strgpdfn + 'finl'), 'mcmc_likelihood_changes')
+    return tdpy.save_figure(figure, path, typefileplot=gdat.typefileplot, close_figure=True)
+
+
+def _plot_mcmc_proposal_likelihood_changes(gdat, strgpdfn):
+    """Plot evaluated candidate-minus-current likelihoods by acceptance."""
+    values = getattr(gdat, 'list' + strgpdfn + 'deltllikprop', None)
+    accepted = getattr(gdat, 'list' + strgpdfn + 'boolpropaccp', None)
+    evaluated = getattr(gdat, 'list' + strgpdfn + 'boolpropfilt', None)
+    if values is None or accepted is None or evaluated is None:
+        return None
+    if any(has_masked_or_complex_values(item) for item in (values, accepted, evaluated)):
+        raise ValueError('Proposal likelihood changes and flags must be unmasked and real.')
+    values = np.asarray(values, dtype=float)
+    accepted = np.asarray(accepted)
+    evaluated = np.asarray(evaluated)
+    chain_count = getattr(gdat, 'numbproc', 1)
+    if isinstance(chain_count, (bool, np.bool_)) or not isinstance(chain_count, (int, np.integer)) or chain_count < 1:
+        raise ValueError('The number of chains must be a positive integer.')
+    chain_count = int(chain_count)
+    if (chain_count < 1 or values.size != accepted.size or values.size != evaluated.size
+            or values.size % chain_count or not np.isin(accepted, [0, 1]).all()
+            or not np.isin(evaluated, [0, 1]).all()):
+        raise ValueError('Proposal likelihood changes and flags must align across chains.')
+    values = values.reshape(-1, chain_count)
+    accepted = accepted.reshape(-1, chain_count).astype(bool)
+    evaluated = evaluated.reshape(-1, chain_count).astype(bool)
+    if np.any(accepted & ~evaluated):
+        raise ValueError('Filtered proposals cannot be marked accepted.')
+    log_ratio = getattr(gdat, 'list' + strgpdfn + 'accplprb', None)
+    probability = getattr(gdat, 'list' + strgpdfn + 'accpprob', None)
+    if log_ratio is not None:
+        if has_masked_or_complex_values(log_ratio):
+            raise ValueError('Proposal acceptance histories must be unmasked and real.')
+        log_ratio = np.asarray(log_ratio, dtype=float)
+        if log_ratio.size != values.size:
+            raise ValueError('Proposal acceptance histories must align across chains.')
+        log_ratio = log_ratio.reshape(values.shape)
+        if np.isnan(log_ratio[evaluated]).any() or np.any(accepted & np.isneginf(log_ratio)):
+            raise ValueError('Proposal acceptance log ratios are inconsistent with the recorded decisions.')
+    if probability is not None:
+        if has_masked_or_complex_values(probability):
+            raise ValueError('Proposal acceptance histories must be unmasked and real.')
+        probability = np.asarray(probability, dtype=float)
+        if probability.size != values.size:
+            raise ValueError('Proposal acceptance histories must align across chains.')
+        probability = probability.reshape(values.shape)
+        if (not np.isfinite(probability).all() or np.any((probability < 0.) | (probability > 1.))
+                or np.any(accepted & (probability == 0.))):
+            raise ValueError('Proposal acceptance probabilities are inconsistent with the recorded decisions.')
+    if log_ratio is not None and probability is not None:
+        with np.errstate(under='ignore', invalid='ignore'):
+            expected = np.exp(np.minimum(log_ratio, 0.))
+        expected = np.where(np.isfinite(expected), expected, 0.)
+        if not np.allclose(probability, expected, rtol=1e-12, atol=0.):
+            raise ValueError('Proposal acceptance probabilities are inconsistent with the recorded log ratios or decisions.')
+    history = getattr(gdat, 'list' + strgpdfn + 'logprob', None)
+    if history is not None:
+        if has_masked_or_complex_values(history):
+            raise ValueError('Recorded log probabilities must be unmasked and real.')
+        history = np.asarray(history, dtype=float)
+        if history.ndim < 2 or history.shape[-1] != 3 or history.size != 3 * values.size:
+            raise ValueError('Recorded log probabilities must align across sweeps and chains.')
+        likelihood = history.reshape(-1, chain_count, 3)[:, :, 0]
+        previous, current = likelihood[:-1], likelihood[1:]
+        expected = np.where(accepted[1:], values[1:], 0.)
+        valid = finite_values_mask(previous, current, expected)
+        tolerance = 8 * np.finfo(float).eps * np.maximum(1., np.maximum(np.abs(previous), np.abs(current)))
+        with np.errstate(over='ignore', invalid='ignore', under='ignore'):
+            consistent = np.isclose(current - previous, expected, rtol=1e-12, atol=tolerance)
+        if np.any(valid & ~consistent):
+            raise ValueError('Proposal decisions are inconsistent with the retained likelihood history.')
+    finite = evaluated & np.isfinite(values)
+    if not finite.any():
+        return None
+    figure, axes = plt.subplots(2, 1, figsize=(9, 6), constrained_layout=True)
+    axes[0].set_yscale('symlog', linthresh=1.)
+    trace_transform = axes[0].yaxis.get_transform()
+    transformed = trace_transform.transform(values[finite])
+    lower, upper = np.min(transformed), np.max(transformed)
+    padding = 0.03 * max(upper - lower, 1.)
+    transform_limit = np.nextafter(trace_transform.transform(np.array([np.finfo(float).max]))[0], 0.)
+    trace_limits = trace_transform.inverted().transform(
+        np.clip([lower - padding, upper + padding], -transform_limit, transform_limit))
+    trace_limits[0] = min(trace_limits[0], np.min(values[finite]))
+    trace_limits[1] = max(trace_limits[1], np.max(values[finite]))
+    axes[0].set_xlim(-0.5, max(0.5, values.shape[0] - 0.5))
+    axes[0].set_ylim(trace_limits)
+    sweeps = np.arange(values.shape[0])
+    for chain in range(chain_count):
+        for flag, color, label in ((True, '#007360', 'Accepted'), (False, '#b54c32', 'Rejected')):
+            selected = finite[:, chain] & (accepted[:, chain] == flag)
+            if selected.any():
+                axes[0].scatter(sweeps[selected], values[selected, chain], s=10, color=color,
+                                label=f'Chain {chain + 1} {label.lower()}', zorder=4 if flag else 3)
+    axes[0].plot([gdat.numbburn, gdat.numbburn], trace_limits, color='black', linestyle='--', label='End of burn-in')
+    axes[0].set(xlabel='MCMC sweep index', ylabel='Proposed change in log likelihood [nat]')
+    handles, labels = axes[0].get_legend_handles_labels()
+    figure.legend(handles, labels, loc='outside upper center', ncols=min(3, len(handles)),
+                  fancybox=True, framealpha=1.)
+    axes[1].set_xscale('symlog', linthresh=1.)
+    transform = axes[1].xaxis.get_transform()
+    transformed_bins = np.histogram_bin_edges(transform.transform(values[finite]), bins=50)
+    bins = transform.inverted().transform(np.clip(transformed_bins, -transform_limit, transform_limit))
+    bins[0] = min(bins[0], np.min(values[finite]))
+    bins[-1] = max(bins[-1], np.max(values[finite]))
+    axes[1].set_xlim(bins[0], bins[-1])
+    for flag, color, label in ((True, '#007360', 'Accepted'), (False, '#b54c32', 'Rejected')):
+        selected = finite & (accepted == flag)
+        if selected.any():
+            axes[1].hist(values[selected], bins=bins, histtype='step', color=color, label=label)
+    axes[1].set(xlabel='Proposed change in log likelihood [nat]', ylabel='Finite proposal count')
+    axes[1].set_title(f'{np.count_nonzero(evaluated & ~np.isfinite(values))} nonfinite evaluated proposals excluded')
+    for axis in axes:
+        axis.grid(False)
+    path = os.path.join(getattr(gdat, 'path' + strgpdfn + 'finl'), 'mcmc_proposal_likelihood_changes')
+    return tdpy.save_figure(figure, path, typefileplot=gdat.typefileplot, close_figure=True)
+
+
+def _plot_element_likelihood_differences(gdat, strgpdfn):
+    """Plot retained element-wise likelihood changes from removing each element."""
+    catalogs = getattr(gdat, 'list' + strgpdfn + 'dictelem', None)
+    if catalogs is None or len(catalogs) == 0:
+        return None
+    chain_count = int(getattr(gdat, 'numbproc', 1))
+    if chain_count < 1 or len(catalogs) % chain_count:
+        raise ValueError('Retained catalogs must contain complete draws for each chain.')
+    draw_count = len(catalogs) // chain_count
+    saved_sweeps = getattr(gdat, 'indxswepsave', None)
+    if saved_sweeps is None:
+        times = np.arange(draw_count)
+        time_label = 'Retained sample index'
+    else:
+        if has_masked_or_complex_values(saved_sweeps):
+            raise ValueError('Saved sweep indices must be unmasked and real.')
+        times = np.asarray(saved_sweeps)
+        if times.ndim != 1 or times.dtype.kind not in 'iu' or times.size < draw_count or (times < 0).any():
+            raise ValueError('Saved sweep indices must cover the retained catalogs.')
+        times = times[:draw_count]
+        time_label = 'MCMC sweep index'
+    counts = getattr(gdat, 'list' + strgpdfn + 'numbelem', None)
+    if counts is not None:
+        if has_masked_or_complex_values(counts):
+            raise ValueError('Retained element counts must be unmasked and real.')
+        counts = np.asarray(counts)
+        if counts.ndim == 1:
+            counts = counts[:, None]
+        if (counts.ndim != 2 or counts.shape[0] != len(catalogs) or counts.dtype.kind not in 'iuf'
+                or not np.isfinite(counts).all() or (counts < 0).any() or (counts != np.floor(counts)).any()):
+            raise ValueError('Retained element counts must align with the catalogs.')
+    chain_times = [[] for _ in range(chain_count)]
+    chain_values = [[] for _ in range(chain_count)]
+    nonfinite_count = 0
+    for sample_index, catalog in enumerate(catalogs):
+        chain = sample_index % chain_count
+        if counts is not None and counts.shape[1] != len(catalog):
+            raise ValueError('Retained element counts must align with the catalog populations.')
+        for population_index, population in enumerate(catalog):
+            if 'deltllik' not in population:
+                return None
+            values = population['deltllik']
+            if has_masked_or_complex_values(values):
+                raise ValueError('Element likelihood differences must be unmasked and real.')
+            values = np.asarray(values, dtype=float)
+            if values.ndim != 1:
+                raise ValueError('Element likelihood differences must be one-dimensional.')
+            if counts is not None and values.size != counts[sample_index, population_index]:
+                raise ValueError('Element likelihood differences must match the retained element count.')
+            nonfinite_count += np.count_nonzero(~np.isfinite(values))
+            values = values[np.isfinite(values)]
+            chain_times[chain].extend([times[sample_index // chain_count]] * values.size)
+            chain_values[chain].extend(values)
+    finite = np.concatenate([np.asarray(values) for values in chain_values])
+    if finite.size == 0:
+        return None
+    figure, axes = plt.subplots(2, 1, figsize=(9, 6), constrained_layout=True)
+    foreground = tdpy.plot_background_colors()[1]
+    for chain in range(chain_count):
+        options = {'color': foreground} if chain_count == 1 else {}
+        axes[0].plot(chain_times[chain], chain_values[chain], '.', markersize=2,
+                     label='Chain %d' % (chain + 1), **options)
+    axes[0].set(xlabel=time_label, ylabel='Element likelihood difference [nat]')
+    if chain_count > 1:
+        axes[0].legend(fancybox=True, framealpha=1.)
+    axes[1].hist(finite, bins=50, color=foreground)
+    axes[1].set(xlabel='Element likelihood difference [nat]', ylabel='Finite element count')
+    if nonfinite_count:
+        axes[1].set_title('%d nonfinite values excluded' % nonfinite_count)
+    for axis in axes:
+        axis.grid(False)
+    path = os.path.join(getattr(gdat, 'path' + strgpdfn + 'finl'), 'element_likelihood_differences')
     return tdpy.save_figure(figure, path, typefileplot=gdat.typefileplot, close_figure=True)
 
 
@@ -699,6 +965,8 @@ def samp_xposyposfromtmpl(gdat, probtmpl):
 ### probability distribution functions
 def retr_lprbpois(data, modl):
     """Return normalized Poisson log probabilities for broadcastable inputs."""
+    if np.ma.is_masked(data) or np.ma.is_masked(modl):
+        raise ValueError("Poisson inputs must contain unmasked real values")
     data, modl = np.broadcast_arrays(data, modl)
     return poisson_log_likelihood(data, modl, include_constant=True)
     
@@ -709,7 +977,12 @@ pdfn_self = tdpy.pdfn_self
 
 def retr_sbrtpnts(gdat, xpos, ypos, spec, psfnintp, indxpixlelem):
     """Return the surface brightness of one PSF-convolved point source."""
-    if gdat.kernevaltype == 'ulip':
+    if isinstance(psfnintp, FieldDependentPSF):
+        if gdat.typepixl != 'cart':
+            raise ValueError('Field-dependent PSFs require Cartesian pixels')
+        psfntemp = psfnintp.evaluate(xpos, ypos, gdat.xposgrid[indxpixlelem] - xpos,
+                                    gdat.yposgrid[indxpixlelem] - ypos)
+    elif gdat.kernevaltype == 'ulip':
         dist = retr_angldistunit(gdat, xpos, ypos, indxpixlelem)
         psfntemp = psfnintp(dist)
     elif gdat.kernevaltype == 'bspx':
@@ -836,17 +1109,17 @@ def cdfn_paragenrscalbase(gdat, strgmodl, paragenrscalbase, thisindxparagenrbase
             paragenrscalbaseunit = tdpy.cdfn_logt(paragenrscalbase, listminmparagenrscalbase, maxmparagenrscalbase)
 
         elif scalparagenrbase == 'atan':
-            gmod.listmaxmparagenrscalbase = gmod.listmaxmparagenrscalbase[thisindxparagenrbase]
-            paragenrscalbaseunit = cdfn_atan(paragenrscalbase, listminmparagenrscalbase, gmod.listmaxmparagenrscalbase)
+            maxmatan = gmod.listmaxmparagenrscalbase[thisindxparagenrbase]
+            paragenrscalbaseunit = tdpy.cdfn_atan(paragenrscalbase, listminmparagenrscalbase, maxmatan)
     
     elif scalparagenrbase == 'gaus' or scalparagenrbase == 'eerr':
         meanparagenrscalbase = gmod.meanpara.genrbase[thisindxparagenrbase]
         stdvparagenrscalbase = gmod.stdvpara.genrbase[thisindxparagenrbase]
         if scalparagenrbase == 'eerr':
-            gmod.cdfnlistminmparagenrscalbaseunit = gmod.cdfnlistminmparagenrscalbaseunit[thisindxparagenrbase]
-            gmod.listparagenrscalbaseunitdiff = gmod.listparagenrscalbaseunitdiff[thisindxparagenrbase]
-            paragenrscalbaseunit = cdfn_eerr(paragenrscalbase, meanparagenrscalbase, stdvparagenrscalbase, \
-                                                                            gmod.cdfnlistminmparagenrscalbaseunit, gmod.listparagenrscalbaseunitdiff)
+            cdfnminm = gmod.cdfnminmparagenrscalbaseunit[thisindxparagenrbase]
+            cdfndiff = gmod.listparagenrscalbaseunitdiff[thisindxparagenrbase]
+            paragenrscalbaseunit = tdpy.cdfn_eerr(paragenrscalbase, meanparagenrscalbase, stdvparagenrscalbase, \
+                                                   cdfnminm, cdfndiff)
         else:
             paragenrscalbaseunit = tdpy.cdfn_gaus(paragenrscalbase, meanparagenrscalbase, stdvparagenrscalbase)
 
@@ -959,6 +1232,14 @@ def icdf_paragenrscalbase(gdat, strgmodl, paragenrunitbase, scaltype, indxparage
 def icdf_trap(gdat, strgmodl, cdfn, paragenrscalfull, scalcomp, nameparagenrelem, l):
     
     gmod = getattr(gdat, strgmodl)
+
+    if scalcomp == 'powrfix':
+        minm = getattr(gmod.minmpara, nameparagenrelem)
+        maxm = getattr(gmod.maxmpara, nameparagenrelem)
+        exponent = float(gdat.truefluxdistslop)
+        if exponent == -1.:
+            return tdpy.icdf_logt(cdfn, minm, maxm)
+        return tdpy.icdf_powr(cdfn, minm, maxm, -exponent)
     
     if scalcomp == 'self' or scalcomp == 'powr' or scalcomp == 'dpowslopbrek' or scalcomp == 'logt':
         minm = getattr(gmod.minmpara, nameparagenrelem)
@@ -1106,7 +1387,7 @@ def updt_stat(gdat, gdatmodi):
         gdatmodi.this.indxparagenrelemfull = retr_indxparagenrelemfull(gdat, gdatmodi.this.indxelemfull, 'fitt')
 
 
-def initcompfromstat(gdat, gdatmodi, namerefr):
+def initcompfromstat(gdat, gdatmodi, namerefr, boolstrict=False):
 
     gmod = gdat.fitt
     statethis = gmod.this if gdatmodi is None else gdatmodi.this
@@ -1143,10 +1424,14 @@ def initcompfromstat(gdat, gdatmodi, namerefr):
                     diststdv = statethis.paragenrscalfull[getattr(gdat.fitt.indxpara, 'genrbase' + nameparagenrelem + 'diststdv')[l]]
                     compunit = cdfn_gaus(comp, distmean, diststdv)
             except:
+                if boolstrict:
+                    raise
                 if gdat.typeverb > 0:
                     print('Initialization from the reference catalog failed for %s. Sampling randomly...' % nameparagenrelem)
                 compunit = np.random.rand(statethis.paragenrscalfull[gmod.indxpara.numbelem[l]].astype(int))
             if l >= len(statethis.indxparagenrelemfull) or nameparagenrelem not in statethis.indxparagenrelemfull[l]:
+                if boolstrict:
+                    raise ValueError('Missing component parameter indices: %s' % nameparagenrelem)
                 continue
             indxelemtemp = statethis.indxparagenrelemfull[l][nameparagenrelem]
             if len(indxelemtemp) == 0:
@@ -1156,6 +1441,8 @@ def initcompfromstat(gdat, gdatmodi, namerefr):
             else:
                 compunit = np.asarray(compunit)
                 if compunit.size < len(indxelemtemp):
+                    if boolstrict:
+                        raise ValueError('Incomplete component parameters: %s' % nameparagenrelem)
                     compunittarg = np.random.rand(len(indxelemtemp))
                 else:
                     compunittarg = compunit[:len(indxelemtemp)]
@@ -1177,7 +1464,8 @@ def retr_indxpixlelemconc(gdat, strgmodl, dictelem, l):
     ypos = dictelem[l]['ypos']
     varbampl = dictelem[l][amplname]
     
-    if gmod.typeelemspateval[l] == 'locl':
+    field_psf = isinstance(getattr(gmod, 'field_psf', None), FieldDependentPSF)
+    if gmod.typeelemspateval[l] == 'locl' and not (field_psf and gmod.boolelempsfn[l]):
         listindxpixlelem = [[] for k in range(xpos.size)]
         for k in range(xpos.size):
             indxpixlpnts = retr_indxpixl(gdat, ypos[k], xpos[k])
@@ -1215,7 +1503,7 @@ def retr_angldistunit(gdat, xpos, ypos, indxpixlelem, retranglcosi=False):
             return angldist
     
     else:
-        angldist = np.sqrt((xpos - gdat.xposgrid[indxpixlelem])**2 + (ypos - gdat.yposgrid[indxpixlelem])**2)
+        angldist = retr_gang(xpos - gdat.xposgrid[indxpixlelem], ypos - gdat.yposgrid[indxpixlelem])
         
         return angldist
     
@@ -1302,29 +1590,6 @@ def _retr_sbrt_from_cntp(gdat, cntp):
     return brightness
 
 
-def _rescale_hst_mock_model(gdat, strgmodl, strgstat, sbrt_model, count_model):
-    """Apply the HST mock count floor before likelihood evaluation."""
-    if not (
-        strgmodl == 'fitt'
-        and strgstat == 'this'
-        and gdat.typedata == 'simu'
-        and gdat.typeexpr.startswith('HST_WFC3')
-    ):
-        return sbrt_model, count_model
-
-    expected_total = float(np.sum(count_model)) if np.size(count_model) else 0.0
-    observed_total = float(np.sum(gdat.cntpdata)) if np.size(gdat.cntpdata) else 0.0
-    if (np.isfinite(expected_total) and np.isfinite(observed_total)
-            and expected_total > 0.0 and observed_total > 0.0
-            and expected_total < 0.05 * observed_total):
-        scale = observed_total / expected_total
-        sbrt_model = np.asarray(sbrt_model) * scale
-        count_model = retr_cntp(gdat, sbrt_model)
-        if gdat.typeverb > -1:
-            print('Warning: rescaled HST mock model before likelihood evaluation by %.3g.' % scale)
-    return sbrt_model, count_model
-
-
 ## plotting
 ### construct path for plots
 def retr_plotpath(gdat, gdatmodi, strgpdfn, strgstat, strgmodl, strgplot, nameinte=''):
@@ -1340,7 +1605,7 @@ def retr_plotpath(gdat, gdatmodi, strgpdfn, strgstat, strgmodl, strgplot, namein
         else:
             path = gdat.pathplotcnfg + strgpdfn + '/fram/' + nameinte + strgstat + strgplot + '_swep%09d.%s' % (gdatmodi.cntrswep, gdat.typefileplot)
     
-    return path
+    return prefix_visual_filename(path)
 
 
 ### determine the marker size
@@ -1371,7 +1636,7 @@ def retr_psfpchan(gdat, gmod):
 def retr_psfpsdss(gdat, gmod):
     """Set representative Gaussian PSF widths for the five SDSS bands."""
     fwhm_arcsec = np.array([1.35, 1.25, 1.20, 1.30, 1.45])  # [arcsec], z i r g u
-    gmod.psfpexpr = fwhm_arcsec / 2.355 / gdat.anglfact
+    gmod.psfpexpr = _gaussian_sigma_approx(fwhm_arcsec) / gdat.anglfact
    
 
 def retr_psfpsdyn(gmod):
@@ -1770,16 +2035,20 @@ def prop_stat(gdat, gdatmodi, strgmodl, thisindxelem=None, thisindxpopl=None, br
         gdatmodi.this.indxproptype = 5
         gdatmodi.this.indxjumpindxelem = int(np.random.choice(int(numbelemtemp)))
 
-    elif gmod.numbpopl > 0 and (deth or brth or np.random.rand() < probtran) and \
-                        not (numbelemtemp == minmnumbelemtran and numbelemtemp == maxmnumbelemtran):
+    elif gmod.numbpopl > 0 and (deth or brth or (np.random.rand() < probtran and \
+                        not (numbelemtemp == minmnumbelemtran and numbelemtemp == maxmnumbelemtran))):
 
         if brth or deth or np.random.rand() < probbrde or \
                             numbelemtemp == gmod.maxmpara.numbelem[gdatmodi.indxpopltran] and numbelemtemp == 1 or numbelemtemp == 0:
             
             ## births and deaths
-            if numbelemtemp == maxmnumbelemtran or deth:
+            if deth:
                 gdatmodi.this.indxproptype = 2
-            elif numbelemtemp == minmnumbelemtran or brth or (gmod.boollens and numbelemtemp <= 1):
+            elif brth:
+                gdatmodi.this.indxproptype = 1
+            elif numbelemtemp == maxmnumbelemtran:
+                gdatmodi.this.indxproptype = 2
+            elif numbelemtemp == minmnumbelemtran or (gmod.boollens and numbelemtemp <= 1):
                 gdatmodi.this.indxproptype = 1
             else:
                 if np.random.rand() < 0.5:
@@ -1920,7 +2189,7 @@ def prop_stat(gdat, gdatmodi, strgmodl, thisindxelem=None, thisindxpopl=None, br
         stdp = np.asarray(getattr(gdatmodi, 'stdp', []), dtype=float)
         if stdp.size > 0:
             stdpvalid = stdp
-            stdpvalid = stdpvalid[np.where(np.isfinite(stdpvalid) & (stdpvalid > 0.))[0]]
+            stdpvalid = stdpvalid[np.where(finite_positive_mask(stdpvalid))[0]]
             if stdpvalid.size > 0:
                 stdpfallback = float(np.median(stdpvalid))
         for k, indxstdp in enumerate(thisindxstdp):
@@ -2838,7 +3107,7 @@ def retr_probmerg(gdat, gdatmodi, paragenrscalfull, indxparagenrfullelem, indxpo
             distsqrd = ((xpostotl - xpostotl[indxelemfullreff])**2 + (ypostotl - ypostotl[indxelemfullreff])**2) / gdat.radispmr**2
         # normalize in log space so that distant pairs keep a finite, nonzero merge probability
         logweig = np.delete(-0.5 * distsqrd, indxelemfullreff)
-        logweig -= logsumexp(logweig)
+        logweig = normalize_log_weights(logweig)
         listweigmerg.append(np.exp(logweig))
         if strgtype == 'pair':
             indxothr = gdatmodi.indxelemfullmodi[1 - a]
@@ -2909,27 +3178,36 @@ def retr_eerrnorm(minmvarb, maxmvarb, meanvarb, stdvvarb):
     return cdfnminm, cdfndiff
     
 
+def _validate_condcatl_configuration(coordinate_names, distance_maximum):
+    if isinstance(coordinate_names, str):
+        raise ValueError('coordinate_names must contain one or two distinct feature names')
+    try:
+        coordinate_names = tuple(coordinate_names)
+    except TypeError as excp:
+        raise ValueError('coordinate_names must contain one or two distinct feature names') from excp
+    if (len(coordinate_names) not in (1, 2)
+            or any(not isinstance(name, str) or not name for name in coordinate_names)
+            or len(set(coordinate_names)) != len(coordinate_names)):
+        raise ValueError('coordinate_names must contain one or two distinct feature names')
+    if distance_maximum is None and coordinate_names != ('xpos', 'ypos'):
+        raise ValueError('Nonspatial coordinates require an explicit distance tolerance')
+    if distance_maximum is not None and (not isinstance(distance_maximum, (int, float, np.integer, np.floating))
+            or isinstance(distance_maximum, (bool, np.bool_))
+            or not np.isfinite(distance_maximum) or distance_maximum <= 0):
+        raise ValueError('distance_maximum must be finite and positive')
+    return coordinate_names
+
+
 def retr_condcatl(gdat, *, coordinate_names=('xpos', 'ypos'), distance_maximum=None):
     """Condense posterior catalogs using one or two caller-selected coordinates.
 
     Nonspatial coordinates require an explicit distance tolerance in their input
     units. The default spatial pair retains the existing angular tolerance.
     """
-    if isinstance(coordinate_names, str):
-        raise ValueError('coordinate_names must contain one or two distinct feature names')
-    coordinate_names = tuple(coordinate_names)
-    if (len(coordinate_names) not in (1, 2)
-            or any(not isinstance(name, str) or not name for name in coordinate_names)
-            or len(set(coordinate_names)) != len(coordinate_names)):
-        raise ValueError('coordinate_names must contain one or two distinct feature names')
+    coordinate_names = _validate_condcatl_configuration(coordinate_names, distance_maximum)
     if distance_maximum is None:
-        if coordinate_names != ('xpos', 'ypos'):
-            raise ValueError('Nonspatial coordinates require an explicit distance tolerance')
         distance_maximum = gdat.anglassc
-    if (not isinstance(distance_maximum, (int, float, np.integer, np.floating))
-            or isinstance(distance_maximum, (bool, np.bool_))
-            or not np.isfinite(distance_maximum) or distance_maximum <= 0):
-        raise ValueError('distance_maximum must be finite and positive')
+        _validate_condcatl_configuration(coordinate_names, distance_maximum)
     gmod = gdat.fitt
 
     # setup
@@ -2964,7 +3242,19 @@ def retr_condcatl(gdat, *, coordinate_names=('xpos', 'ypos'), distance_maximum=N
     for stacked_index, (draw_index, population_index, element_index) in enumerate(indxtupl):
         catalog = gdat.listpostdictelem[draw_index][population_index]
         for coordinate_index, name in enumerate(coordinate_names):
-            coordinates[stacked_index, coordinate_index] = catalog[name][element_index]
+            coordinate = catalog[name][element_index]
+            if has_masked_or_complex_values(coordinate):
+                raise ValueError('Condensation coordinate must be an unmasked finite real scalar')
+            coordinate = np.asarray(coordinate)
+            if coordinate.ndim != 0 or coordinate.dtype.kind not in 'iuf':
+                raise ValueError('Condensation coordinate must be an unmasked finite real scalar')
+            if coordinate.dtype.kind in 'iu' and int(float(coordinate)) != int(coordinate):
+                raise ValueError('Condensation coordinate loses integer precision in float conversion')
+            with np.errstate(over='ignore', invalid='ignore'):
+                coordinate = np.asarray(coordinate, dtype=float)
+            if not np.isfinite(coordinate):
+                raise ValueError('Condensation coordinate must be an unmasked finite real scalar')
+            coordinates[stacked_index, coordinate_index] = coordinate
 
     populations = np.asarray([sample[1] for sample in indxtupl])
     if gdat.typeverb > 0:
@@ -3000,7 +3290,7 @@ def retr_condcatl(gdat, *, coordinate_names=('xpos', 'ypos'), distance_maximum=N
     indxstksassc = []
     cntr = 0
     
-    gdat.prvlthrs = 0.05
+    prvlthrs = 0.05
 
     while len(indxstksleft) > 0:
         
@@ -3008,13 +3298,14 @@ def retr_condcatl(gdat, *, coordinate_names=('xpos', 'ypos'), distance_maximum=N
         numbdist = np.zeros(numbstks, dtype=int) - 1
         available_samples = set(indxstksleft)
         for stacked_index in indxstksleft:
-            numbdist[stacked_index] = sum(
-                neighbor in available_samples for neighbor in neighbors[stacked_index]
-            )
+            numbdist[stacked_index] = len({
+                indxtupl[neighbor][0] for neighbor in neighbors[stacked_index]
+                if neighbor in available_samples
+            })
             
         prvlmaxmesti = np.amax(numbdist) / float(gdat.numbsamptotl)
         
-        if prvlmaxmesti < gdat.prvlthrs:
+        if prvlmaxmesti < prvlthrs:
             break
 
         # determine the element with the highest number of neighbors
@@ -3058,56 +3349,70 @@ def retr_condcatl(gdat, *, coordinate_names=('xpos', 'ypos'), distance_maximum=N
                         indxstksleft.remove(indxstksthis)
             cntr += 1
         
-    gdat.dictglob['poststkscond'] = []
-    gdat.dictglob['liststkscond'] = []
+    poststkscond = []
+    liststkscond = []
     # for each condensed element
     for r in range(len(indxstksassc)): 
-        gdat.dictglob['liststkscond'].append([])
-        gdat.dictglob['liststkscond'][r] = {}
-        gdat.dictglob['poststkscond'].append([])
-        gdat.dictglob['poststkscond'][r] = {}
+        liststkscond.append({})
+        poststkscond.append({})
         indxpoplcntr = indxtupl[indxstksassc[r][0]][1]
-        gdat.dictglob['liststkscond'][r]['sample_index'] = []
-        gdat.dictglob['liststkscond'][r]['population'] = indxpoplcntr
+        liststkscond[r]['sample_index'] = []
+        liststkscond[r]['population'] = indxpoplcntr
         for strgfeat in gmod.namepara.genrelem[indxpoplcntr]:
-            gdat.dictglob['liststkscond'][r][strgfeat] = []
+            liststkscond[r][strgfeat] = []
 
         # for each associated sample associated with the central stacked sample 
         for k in range(len(indxstksassc[r])):
             indxsamptotlcntr = indxtupl[indxstksassc[r][k]][0]
             indxpoplcntr = indxtupl[indxstksassc[r][k]][1]
             indxelemcntr = indxtupl[indxstksassc[r][k]][2]
-            gdat.dictglob['liststkscond'][r]['sample_index'].append(indxsamptotlcntr)
+            liststkscond[r]['sample_index'].append(indxsamptotlcntr)
             
             for strgfeat in gmod.namepara.genrelem[indxpoplcntr]:
                 temp = gdat.listpostdictelem[indxsamptotlcntr][indxpoplcntr][strgfeat]
-                if np.size(temp) > indxelemcntr:
-                    temp = temp[..., indxelemcntr]
-                    gdat.dictglob['liststkscond'][r][strgfeat].append(temp)
+                if np.ndim(temp) == 0 or np.shape(temp)[-1] <= indxelemcntr:
+                    raise ValueError('Condensation feature %r is missing an active element' % strgfeat)
+                temp = temp[..., indxelemcntr]
+                if np.ma.is_masked(temp):
+                    raise ValueError('Condensation feature %r contains masked active values' % strgfeat)
+                if np.ma.isMaskedArray(temp):
+                    temp = np.asarray(temp)
+                if not np.isfinite(temp).all():
+                    raise ValueError('Condensation feature %r contains nonfinite active values' % strgfeat)
+                liststkscond[r][strgfeat].append(temp)
 
-    for r in range(len(gdat.dictglob['liststkscond'])):
+    for r in range(len(liststkscond)):
         indxpoplcntr = indxtupl[indxstksassc[r][0]][1]
         for strgfeat in gmod.namepara.genrelem[indxpoplcntr]:
-            arry = np.stack(gdat.dictglob['liststkscond'][r][strgfeat], axis=0)
-            gdat.dictglob['poststkscond'][r][strgfeat] = np.zeros(([3] + list(arry.shape[1:])))
-            gdat.dictglob['poststkscond'][r][strgfeat][0, ...] = np.median(arry, axis=0)
-            gdat.dictglob['poststkscond'][r][strgfeat][1, ...] = np.percentile(arry, 16., axis=0)
-            gdat.dictglob['poststkscond'][r][strgfeat][2, ...] = np.percentile(arry, 84., axis=0)
+            arry = np.stack(liststkscond[r][strgfeat], axis=0)
+            poststkscond[r][strgfeat] = np.zeros(([3] + list(arry.shape[1:])))
+            poststkscond[r][strgfeat][0, ...] = np.median(arry, axis=0)
+            poststkscond[r][strgfeat][1, ...] = np.percentile(arry, 16., axis=0)
+            poststkscond[r][strgfeat][2, ...] = np.percentile(arry, 84., axis=0)
             
-    gdat.numbstkscond = len(gdat.dictglob['liststkscond'])
+    numbstkscond = len(liststkscond)
+    indxstkscond = np.arange(numbstkscond)
+    prvl = np.empty(numbstkscond)
+    for r in indxstkscond:
+        prvl[r] = len(np.unique([indxtupl[indx][0] for indx in indxstksassc[r]]))
+    prvl /= gdat.numbsamptotl
+    blimprvl = np.linspace(0., 1., 11)
+    histprvl = np.histogram(prvl, bins=blimprvl)[0]
+    prvlthrs = 0.1
+    indxprvlhigh = np.where(prvl > prvlthrs)[0]
 
-    gdat.indxstkscond = np.arange(gdat.numbstkscond)
-    gdat.prvl = np.empty(gdat.numbstkscond)
-    for r in gdat.indxstkscond:
-        gdat.prvl[r] = len(np.unique([indxtupl[indx][0] for indx in indxstksassc[r]]))
-    gdat.prvl /= gdat.numbsamptotl
+    gdat.numbstkscond = numbstkscond
+    gdat.indxstkscond = indxstkscond
+    gdat.prvl = prvl
     gdat.minmprvl = 0.
     gdat.maxmprvl = 1.
-    gdat.blimpara.prvl = np.linspace(gdat.minmprvl, gdat.maxmprvl, 11)
-    gdat.histprvl = np.histogram(gdat.prvl, bins=gdat.blimpara.prvl)[0]
-    gdat.prvlthrs = 0.1 
-    gdat.indxprvlhigh = np.where(gdat.prvl > gdat.prvlthrs)[0]
-    gdat.numbprvlhigh = gdat.indxprvlhigh.size
+    gdat.blimpara.prvl = blimprvl
+    gdat.histprvl = histprvl
+    gdat.prvlthrs = prvlthrs
+    gdat.indxprvlhigh = indxprvlhigh
+    gdat.numbprvlhigh = indxprvlhigh.size
+    gdat.dictglob['poststkscond'] = poststkscond
+    gdat.dictglob['liststkscond'] = liststkscond
 
 
 def retr_conv(gdat, defl):
@@ -3179,7 +3484,7 @@ def setp_propelemdata(gdat, numbgrid=400):
             return minm * (maxm / minm)**unit
         return minm + (maxm - minm) * unit
 
-    unit = (np.arange(numbgrid) + 0.5) / numbgrid
+    unit = unit_interval_midpoints(numbgrid)
     dictelem = {name: np.full(numbgrid, icdf(name, 0.5)) for name in names}
     dictelem['elin'] = icdf('elin', unit)
     dictelem['flux'] = np.ones(numbgrid)
@@ -4218,7 +4523,7 @@ def init_image( \
         if gdat.typeexpr == 'tess':
             gdat.anglfact = 60 * 180. / np.pi
         if gdat.typeexpr == 'sdss' or gdat.typeexpr == 'chan' or gdat.typeexpr.startswith('HST'):
-            gdat.anglfact = 3600 * 180. / np.pi
+            gdat.anglfact = arcseconds_per_radian()
         if gdat.typeexpr in ['fire', 'sche', 'gmix']:
             gdat.anglfact = 1.
     
@@ -5832,9 +6137,9 @@ def setp_modlemis_finl(gdat, strgmodl='fitt'):
                 setp_varb(gdat, 'wvecodim', strgmodl=strgmodl)
                 setp_varb(gdat, 'wlenodim', strgmodl=strgmodl, boolinvr=True)
                 gdat.bctrpara.wvecxpos, gdat.bctrpara.wvecypos = np.meshgrid(gdat.bctrpara.wvecodim, gdat.bctrpara.wvecodim, indexing='ij')
-                gdat.bctrpara.wvec = np.sqrt(gdat.bctrpara.wvecxpos**2 + gdat.bctrpara.wvecypos**2)
+                gdat.bctrpara.wvec = retr_gang(gdat.bctrpara.wvecxpos, gdat.bctrpara.wvecypos)
         gdat.bctrpara.mpolxpos, gdat.bctrpara.mpolypos = np.meshgrid(gdat.bctrpara.mpolodim, gdat.bctrpara.mpolodim, indexing='ij')
-        gdat.bctrpara.mpol = np.sqrt(gdat.bctrpara.mpolxpos**2 + gdat.bctrpara.mpolypos**2)
+        gdat.bctrpara.mpol = retr_gang(gdat.bctrpara.mpolxpos, gdat.bctrpara.mpolypos)
 
     for strgmodl in gdat.liststrgmodl:
         gmod = getattr(gdat, strgmodl)
@@ -5910,7 +6215,7 @@ def setp_modlemis_finl(gdat, strgmodl='fitt'):
             if mask[0] == 'sqre':
                 indxpixlmask = np.where((gdat.xposgrid > mask[1]) & (gdat.xposgrid < mask[2]) & (gdat.yposgrid > mask[3]) & (gdat.yposgrid < mask[4]))[0]
             if mask[0] == 'circ':
-                indxpixlmask = np.where(np.sqrt((gdat.xposgrid - mask[1])**2 + (gdat.yposgrid - mask[2])**2) < mask[3])[0]
+                indxpixlmask = np.where(retr_gang(gdat.xposgrid - mask[1], gdat.yposgrid - mask[2]) < mask[3])[0]
             if mask[0] == 'hstr':
                 indxpixlmask = np.where((gdat.yposgrid > mask[1]) & (gdat.yposgrid < mask[2]))[0]
             if gdat.typemaskexpo == 'zero':
@@ -6131,10 +6436,18 @@ def setp_paragenrscalbase(gdat, strgmodl='fitt'):
         names = ['xpos', 'ypos', 'flux', 'sind', 'curv', 'expc']
         names += ['sindcolr%04d' % i for i in gdat.indxenerinde]
         energy_cutoff_bounds = (0.1, 100.) if gdat.typeexpr in ['chan', 'sdss'] else (0.1, 1e3)
+        minimum_flux = 1e-11
+        if gdat.typeexpr == 'chan' and strgmodl == 'fitt' and hasattr(gdat, 'fittminmflux'):
+            value = gdat.fittminmflux
+            if (has_masked_or_complex_values(value) or isinstance(value, (bool, np.bool_))
+                    or np.asarray(value).ndim != 0 or np.asarray(value).dtype.kind not in 'iuf'
+                    or not np.isfinite(value) or not 0 < value < 1e-7):
+                raise ValueError('fittminmflux must be finite and between zero and the maximum flux')
+            minimum_flux = float(value)
         bounds = {
             'xpos': (-gdat.maxmgangdata, gdat.maxmgangdata),
             'ypos': (-gdat.maxmgangdata, gdat.maxmgangdata),
-            'flux': (1e-11, 1e-7),
+            'flux': (minimum_flux, 1e-7),
             'sind': (0., 4.),
             'curv': (-1., 1.),
             'expc': energy_cutoff_bounds,  # [keV] for Chandra, [GeV] for Fermi-LAT
@@ -6153,7 +6466,7 @@ def setp_paragenrscalbase(gdat, strgmodl='fitt'):
                 else:
                     bins = np.linspace(minm, maxm, numbbinsplot + 1)
                 setattr(gdat.blimpara, name, bins)
-                setattr(gdat.bctrpara, name, 0.5 * (bins[:-1] + bins[1:]))
+                setattr(gdat.bctrpara, name, bin_centers_from_edges(bins))
             for l in gmod.indxpopl:
                 setattr(gmod.minmpara, name + 'pop%d' % l, minm)
                 setattr(gmod.maxmpara, name + 'pop%d' % l, maxm)
@@ -6164,6 +6477,18 @@ def setp_paragenrscalbase(gdat, strgmodl='fitt'):
             ['self', 'self', 'logt', 'self', 'self', 'logt'] + ['self' for _ in gdat.indxenerinde]
             for _ in gmod.indxpopl
         ]
+        if gdat.typeexpr == 'ferm' and strgmodl == 'true' and hasattr(gdat, 'truefluxdistslop'):
+            exponent = gdat.truefluxdistslop
+            if (has_masked_or_complex_values(exponent) or isinstance(exponent, (bool, np.bool_))
+                    or np.asarray(exponent).ndim != 0 or np.asarray(exponent).dtype.kind not in 'iuf'
+                    or not np.isfinite(exponent)):
+                raise ValueError('truefluxdistslop must be a finite real scalar')
+            exponent = float(exponent)
+            maximum_power = (np.log(np.finfo(float).max) - 64.) / max(abs(np.log(bound)) for bound in bounds['flux'])
+            if max(abs(exponent), abs(exponent + 1.)) > maximum_power:
+                raise ValueError('truefluxdistslop is outside the supported numerical range for the flux bounds')
+            for l in gmod.indxpopl:
+                gmod.scalpara.genrelem[l][names.index('flux')] = 'powrfix'
         gmod.indxparagenrelemsing = [np.arange(len(names), dtype=int) for _ in gmod.indxpopl]
         gmod.indxparaderielemsing = [np.array([], dtype=int) for _ in gmod.indxpopl]
         gmod.numbparagenrelemsing = np.full(gmod.numbpopl, len(names), dtype=int)
@@ -6194,7 +6519,7 @@ def setp_paragenrscalbase(gdat, strgmodl='fitt'):
                 numbbinsplot = getattr(gdat, 'numbbinsplot', 20)
                 bins = np.geomspace(minm, maxm, numbbinsplot + 1) if minm > 0. else np.linspace(minm, maxm, numbbinsplot + 1)
                 setattr(gdat.blimpara, name, bins)
-                setattr(gdat.bctrpara, name, 0.5 * (bins[:-1] + bins[1:]))
+                setattr(gdat.bctrpara, name, bin_centers_from_edges(bins))
             for l in gmod.indxpopl:
                 setattr(gmod.minmpara, name + 'pop%d' % l, minm)
                 setattr(gmod.maxmpara, name + 'pop%d' % l, maxm)
@@ -6215,7 +6540,7 @@ def setp_paragenrscalbase(gdat, strgmodl='fitt'):
         gmod.numbparagenrelempopl = gmod.maxmpara.numbelem * gmod.numbparagenrelemsing
         gmod.numbparagenrelem = int(np.sum(gmod.numbparagenrelempopl))
     if gdat.typeexpr == 'fire' and gmod.numbpopl > 0 and all(len(names) == 0 for names in gmod.namepara.genrelem):
-        widthenerbin = np.median(np.diff(gdat.blimpara.enerfull))  # [configured axis unit]
+        widthenerbin = median_spacing(gdat.blimpara.enerfull)  # [configured axis unit]
         rangeener = gdat.blimpara.enerfull[-1] - gdat.blimpara.enerfull[0]  # [configured axis unit]
         bounds = {
             'flux': (1e-3, 1e1),
@@ -6260,7 +6585,7 @@ def setp_paragenrscalbase(gdat, strgmodl='fitt'):
                 numbbinsplot = getattr(gdat, 'numbbinsplot', 20)
                 bins = np.geomspace(minm, maxm, numbbinsplot + 1) if scal == 'logt' else np.linspace(minm, maxm, numbbinsplot + 1)
                 setattr(gdat.blimpara, name, bins)
-                setattr(gdat.bctrpara, name, 0.5 * (bins[:-1] + bins[1:]))
+                setattr(gdat.bctrpara, name, bin_centers_from_edges(bins))
             for l, names in enumerate(namespopl):
                 if name in names:
                     setattr(gmod.minmpara, name + 'pop%d' % l, minm)
@@ -7355,7 +7680,7 @@ def setp_varb(gdat, \
 
                 setp_varbcore(gdat, strgmodl, gmodoutp, strgvarb, labl[0], 'lablrootpara')
                 setp_varbcore(gdat, strgmodl, gmodoutp, strgvarb, labl[1], 'lablunitpara')
-                labltotl = tdpy.retr_labltotlsing(labl[0], labl[1])
+                labltotl = tdpy.retr_labltotl(labl[0], labl[1])
                 setp_varbcore(gdat, strgmodl, gmodoutp, strgvarb, labltotl, 'labltotlpara')
             
             if numbbins is not None:
@@ -7408,7 +7733,7 @@ def setp_varb(gdat, \
                 if boolinvr:
                     binsunif = binsunif[::-1]
                 
-                bctrunif = (binsunif[1:] + binsunif[:-1]) / 2.
+                bctrunif = arithmetic_midpoint(binsunif[1:], binsunif[:-1], divide=True)
                 
                 if scal == 'self' or scal == 'drct' or scal == 'pois' or scal == 'gaus' or scal is None:
                     bctr = bctrunif
@@ -7769,14 +8094,14 @@ def make_legdmaps(gdat, strgstat, strgmodl, axis, mosa=False, assc=False):
     temphand, temp = axis.get_legend_handles_labels()
     numblabl = len(temp)
     
-    if numblabl == 4:
+    if numblabl >= 4:
         numbcols = 2
     else:
         numbcols = 3
     if mosa:
-        axis.legend(bbox_to_anchor=[1., 1.15], loc='center', ncol=numbcols)
+        axis.legend(bbox_to_anchor=[1., 1.02], loc='lower center', ncol=numbcols)
     else:
-        axis.legend(bbox_to_anchor=[0.5, 1.15], loc='center', ncol=numbcols)
+        axis.legend(bbox_to_anchor=[0.5, 1.02], loc='lower center', ncol=numbcols)
         
 
 def supr_fram(gdat, gdatmodi, strgstat, strgmodl, axis, indxpoplplot=-1, assc=False):
@@ -7990,7 +8315,7 @@ def retr_levipost(listllik):
     if not np.isfinite(log_likelihoods).all():
         raise ValueError("Posterior log-likelihood samples must be finite")
     with np.errstate(under="ignore"):
-        return float(-logsumexp(-log_likelihoods) + np.log(log_likelihoods.size))
+        return float(-logmeanexp(-log_likelihoods))
 
 
 def retr_infofromlevi(pmeallik, levi):
@@ -8050,7 +8375,7 @@ def retr_angldist(gdat, xposfrst, yposfrst, xposseco, yposseco):
         if boolscal:
             angldist = angldist[0]
     else:
-        angldist = np.sqrt((xposfrst - xposseco)**2 + (yposfrst - yposseco)**2)
+        angldist = retr_gang(xposfrst - xposseco, yposfrst - yposseco)
 
     return angldist
 
@@ -8233,40 +8558,26 @@ def init_stat(gdat):
                 print('Initializing from the state %s...' % path)
                 print('Likelihood:')
                 print(thisfile['lliktotl'][...])
-                
-                # find the number of populations provided
-                maxmindxpopl = 0
-                for l in range(10):
-                    for attr in thisfile:
-                        if attr.startswith('xpospop'):
-                            gmod.indxpopl = int(attr[7])
-                            if gmod.indxpopl > maxmindxpopl:
-                                maxmindxpopl = gmod.indxpopl
-                numbpoplinpt = maxmindxpopl + 1
-                
-                if numbpoplinpt != gmod.numbpopl:
-                    print('State file and fitting metamodel have different number of populations.')
-                
-                # find the number of elements provided
-                cntr = np.zeros(gmod.numbpoplinpt, dtype=int)
-                for attr in thisfile:
-                    if attr.startswith('xpospop'):
-                        gmod.indxpopl = int(attr[7])
-                        cntr[indxpopl] += 1
-                if gdat.typeverb > 0:
-                    print('Number of elements found:')
-                    print(cntr)
+
+            for namepara in gmod.namepara.genrbase:
+                if namepara not in thisfile:
+                    raise KeyError('Missing state parameter: %s' % namepara)
 
             for attr in thisfile:
                 for k, namepara in enumerate(gmod.namepara.genrbase):
                     if namepara == attr:
-                        if gmod.namepara.genr.base.startswith('numbelem'):
+                        if namepara.startswith('numbelempop'):
+                            savednumbelem = thisfile[attr][()]
+                            if not np.isfinite(savednumbelem) or savednumbelem < 0 or savednumbelem != np.floor(savednumbelem):
+                                raise ValueError('Invalid saved element count: %s' % namepara)
                             try:
-                                indxpopltemp = int(gmod.namepara.genrbase[-1])
+                                indxpopltemp = int(namepara[len('numbelempop'):])
                                 initnumbelem = getattr(gdat, 'initnumbelempop%d' % indxpopltemp)
                                 print('Initial condition for the number of elements conflicts with the state file. Defaulting to the argument...')
                             except:
-                                initnumbelem = thisfile[attr][()]
+                                initnumbelem = savednumbelem
+                            if not np.isfinite(initnumbelem) or initnumbelem < 0 or initnumbelem != np.floor(initnumbelem):
+                                raise ValueError('Invalid initial element count: %s' % namepara)
                             gmod.this.paragenrunitfull[k] = initnumbelem
                         else:
                             gmod.this.paragenrunitfull[k] = cdfn_paragenrscalbase(gdat, 'fitt', thisfile[attr][()], k)
@@ -8280,15 +8591,17 @@ def init_stat(gdat):
                             raise Exception('CDF of the retreived state parameter is bad.')
             if gmod.numbpopl > 0:
                 for l in gmod.indxpopl:
-                    maxm.numbelem = getattr(gdat.fitt.maxm, 'numbelempop%d' % l)
-                    if gmod.this.paragenrunitfull[gmod.indxpara.numbelem[l]] > maxm.numbelem:
-                        gmod.this.paragenrunitfull[gmod.indxpara.numbelem[l]] = maxm.numbelem
+                    if gmod.this.paragenrunitfull[gmod.indxpara.numbelem[l]] > maxmnumbelem[l]:
+                        gmod.this.paragenrunitfull[gmod.indxpara.numbelem[l]] = maxmnumbelem[l]
                         if gdat.typeverb > 0:
                             print('Tapering off the element list...')
 
                 gmod.this.indxelemfull = []
                 for l in gmod.indxpopl:
-                    gmod.this.indxelemfull.append(list(range(gmod.this.paragenrunitfull[gmod.indxpara.numbelem[l]].astype(int))))
+                    numbelem = int(gmod.this.paragenrunitfull[gmod.indxpara.numbelem[l]])
+                    gmod.this.numbelem[l] = numbelem
+                    setattr(gmod.this, 'numbelempop%d' % l, numbelem)
+                    gmod.this.indxelemfull.append(list(range(numbelem)))
                 if gdat.typeverb > 0:
                     print('gmod.this.paragenrunitfull[gmod.indxpara.numbelem]')
                     print(gmod.this.paragenrunitfull[gmod.indxpara.numbelem])
@@ -8303,19 +8616,15 @@ def init_stat(gdat):
                 for nameparagenrelem in gmod.namepara.elem:
                     initcomp = [[] for l in gmod.indxpopl]
                     for l in gmod.indxpopl:
-                        initcomp[l] = np.empty(len(gmod.this.indxelemfull[l]))
+                        initcomp[l] = np.empty((1, len(gmod.this.indxelemfull[l])))
                         for k in range(len(gmod.this.indxelemfull[l])):
                             namefiel = '%spop%d%04d' % (nameparagenrelem, l, k)
-                            for attr in thisfile:
-                                if namefiel == attr:
-                                    initcomp[l][k] = thisfile[namefiel][()]
+                            initcomp[l][0, k] = thisfile[namefiel][()]
                     setattr(gdat, 'init' + nameparagenrelem, initcomp)
-                initcompfromstat(gdat, gdatmodi, 'init')
+                initcompfromstat(gdat, None, 'init', boolstrict=True)
             thisfile.close()
         else:
-            boolinitreco = False
-            if gdat.typeverb > 0:
-                print('Could not find the state file, %s, to initialize the sampler.' % path)
+            raise FileNotFoundError(f'Cannot initialize from missing state file: {path}')
     
     if gdat.inittype == 'refr':
         if gdat.typedata == 'inpt':
@@ -8440,7 +8749,7 @@ def writfile(gdattemp, path):
             if attr != 'adisobjt' and attr != 'redsfromdlosobjt' and attr != 'edisintp':
                 setattr(gdattemptemp, attr, valu)
     
-    pickle.dump(gdattemptemp, filepick, protocol=pickle.HIGHEST_PROTOCOL)
+    dump_pickle(gdattemptemp, filepick, protocol=pickle.HIGHEST_PROTOCOL)
     filepick.close()
     filearry.close()
    
@@ -8468,7 +8777,7 @@ def retr_lpriselfdist(gdat, strgmodl, feat, strgfeat):
     minm = getattr(gmod.minmpara, strgfeat)
     maxm = getattr(gmod.maxmpara, strgfeat)
     
-    lpri = np.sum(np.log(pdfn_self(feat, minm, maxm)))
+    lpri = sum_log_density(pdfn_self(feat, minm, maxm))
     
     return lpri
 
@@ -8479,7 +8788,7 @@ def retr_lprilogtdist(gdat, strgmodl, feat, strgfeat):
     minm = getattr(gmod.minmpara, strgfeat)
     maxm = getattr(gmod.maxmpara, strgfeat)
     
-    lpri = np.sum(np.log(pdfn_logt(feat, minm, maxm)))
+    lpri = sum_log_density(pdfn_logt(feat, minm, maxm))
     
     return lpri
 
@@ -8493,13 +8802,13 @@ def retr_lpripowrdist(gdat, strgmodl, feat, strgfeat, paragenrscalfull, l):
     
     slop = paragenrscalfull[getattr(gmod.indxpara, 'slopprio' + strgfeat + 'pop%d' % l)]
     
-    lpri = np.sum(np.log(pdfn_powr(feat, minm, maxm, slop)))
+    lpri = sum_log_density(pdfn_powr(feat, minm, maxm, slop))
     
     return lpri
 
 
 def retr_lpridpowdist(gdat, strgmodl, feat, strgfeat, paragenrscalfull, l):
-    
+    gmod = getattr(gdat, strgmodl)
     minm = getattr(gmod.minmpara, strgfeat)
     maxm = getattr(gmod.maxmpara, strgfeat)
     
@@ -8507,17 +8816,17 @@ def retr_lpridpowdist(gdat, strgmodl, feat, strgfeat, paragenrscalfull, l):
     sloplowr = paragenrscalfull[getattr(gmod.indxpara, 'sloplowrprio' + strgfeat)[l]]
     slopuppr = paragenrscalfull[getattr(gmod.indxpara, 'slopupprprio' + strgfeat)[l]]
     
-    lpri = np.sum(np.log(pdfn_dpow(feat, minm, maxm, brek, sloplowr, slopuppr)))
+    lpri = sum_log_density(pdfn_dpow(feat, minm, maxm, brek, sloplowr, slopuppr))
     
     return lpri
 
 
 def retr_lprigausdist(gdat, strgmodl, feat, strgfeat, paragenrscalfull, l):
-    
+    gmod = getattr(gdat, strgmodl)
     distmean = paragenrscalfull[getattr(gmod.indxpara, strgfeat + 'distmean')[l]]
     diststdv = paragenrscalfull[getattr(gmod.indxpara, strgfeat + 'diststdv')[l]]
     
-    lpri = np.sum(np.log(pdfn_gaus(feat, distmean, diststdv)))
+    lpri = np.sum(logpdf_gaus(feat, distmean, diststdv))
     
     return lpri
 
@@ -8901,21 +9210,6 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
     cntp = dict()
     cntp['modl'] = retr_cntp(gdat, sbrt['modl'])
 
-    # Compatibility fallback: if this-state model counts collapse far below the
-    # existing residual-consistent scale, reconstruct cntpmodl from cntpdata and
-    # the current residual map to avoid degenerate frame outputs.
-    if boolinit and strgmodl == 'fitt' and strgstat == 'this' and gdat.typedata == 'simu' and gdat.typeexpr.startswith('HST_WFC3') and \
-                    hasattr(gdat, 'cntpdata') and hasattr(gmodstat, 'cntpresi'):
-        cntpreco = np.asarray(gdat.cntpdata) - np.asarray(gmodstat.cntpresi)
-        if cntpreco.shape == cntp['modl'].shape:
-            meancntpmodl = float(np.mean(cntp['modl'])) if np.size(cntp['modl']) > 0 else 0.
-            meancntpreco = float(np.mean(cntpreco)) if np.size(cntpreco) > 0 else 0.
-            if np.isfinite(meancntpmodl) and np.isfinite(meancntpreco) and meancntpmodl > 0. and meancntpreco > 0. and \
-                            meancntpmodl < 0.05 * meancntpreco:
-                cntp['modl'] = np.copy(cntpreco)
-                if gdat.typeverb > -1:
-                    print('Warning: restored fitted HST model counts from cntpdata-cntpresi consistency fallback.')
-
     stopchro(gdat, gdatmodi, 'expo')
 
     # simulated-data specific
@@ -8945,13 +9239,8 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
             print('Warning! Model prediction is negative. Correcting to 1e-20...')
             cntp['modl'][indxcubebadd] = 1e-20
 
-    # Keep the brightness map, likelihood input, and saved count map consistent
-    # after any compatibility restoration or positivity correction.
     sbrt['modl'] = _retr_sbrt_from_cntp(gdat, cntp['modl'])
     cntp['modl'] = retr_cntp(gdat, sbrt['modl'])
-    sbrt['modl'], cntp['modl'] = _rescale_hst_mock_model(
-        gdat, strgmodl, strgstat, sbrt['modl'], cntp['modl']
-    )
     if (strgstat == 'next' and getattr(gdat, 'boolmakeanimprop', False)
             and getattr(gdatmodi, 'indxprocwork', 0) == 0):
         gmodstat.cntpmodl = np.copy(cntp['modl'])
@@ -8982,7 +9271,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
             psecodimdatapnts = np.empty((gdat.numbener, gdat.numbsidecarthalf, gdat.numbdqlt))
             psfn = retr_psfn(gdat, psfp, gdat.indxener, gdat.blimpara.angl, gmod.typemodlpsfn, strgmodl)
             fwhm = 2. * retr_psfnwdth(gdat, gmodstat.psfn, 0.5)
-            sigm = fwhm / 2.355
+            sigm = _gaussian_sigma_approx(fwhm)
             psecodimdatapntsprio = np.exp(-2. * gdat.bctrpara.mpolodim[None, :, None] / (0.1 / sigm[:, None, :]))
             lpridiff = 0.
             for i in gdat.indxener:
@@ -8990,7 +9279,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
                     psecdatapnts = retr_psec(gdat, sbrtdatapnts[i, :, m])
                     psecodimdatapnts[i, :, m] = retr_psecodim(gdat, psecdatapnts)
                     psecodimdatapnts[i, :, m] /= psecodimdatapnts[i, 0, m]
-                    lpridiff += -0.5 * np.sum((psecodimdatapnts[i, :, m] - psecodimdatapntsprio[i, :, m])**2)
+                    lpridiff += -0.5 * sum_of_squares(psecodimdatapnts[i, :, m] - psecodimdatapntsprio[i, :, m])
                     setattr(gmodstat, 'psecodimdatapntsen%02devt%d' % (i, m), psecodimdatapnts[i, :, m])
                     setattr(gmodstat, 'psecodimdatapntsprioen%02devt%d'% (i, m), psecodimdatapntsprio[i, :, m])
         lpri[1] = lpridiff 
@@ -9267,7 +9556,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
         deflsingmgtd = np.zeros((gdat.numbpixlcart, gmod.numbdeflsingplot))
         magn = 1. / retr_invm(gdat, defltotltemp) 
         histdefl = np.histogram(defltotltemp, bins=gmod.blimpara.defl)[0]
-        deflsingmgtd = np.sqrt(np.sum(deflsing[...]**2, axis=1))
+        deflsingmgtd = quadrature_sum(deflsing[...], axis=1)
         if gmod.numbpopl > 0:
             if gmod.boolelemlens:
                 histdeflsubh = np.histogram(deflsubhtemp, bins=gdat.blimpara.deflsubh)[0]
@@ -9396,7 +9685,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
 
     # other tertiary variables continues
     ## number of degrees of freedom
-    chi2doff = np.sum(cntp['resi']**2 / gdat.varidata) / max(numbdoff, 1)
+    chi2doff = sum_squared_residuals_over_variance(cntp['resi'], gdat.varidata) / max(numbdoff, 1)
     if gdat.booldiag:
         if not np.isfinite(cntp['resi']).all():
             raise Exception('')
@@ -9501,7 +9790,9 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
                     print('deltllik calculation ended.')
     
     # more derived parameters
-    if (gmod.typeevalpsfn == 'kern' or gmod.typeevalpsfn == 'full') and (strgmodl == 'true' or boolinit or gdat.boolmodipsfn):
+    if ((gmod.typeevalpsfn == 'kern' or gmod.typeevalpsfn == 'full')
+            and (strgmodl == 'true' or boolinit or gdat.boolmodipsfn)
+            and not isinstance(gmodstat.psfnintp, FieldDependentPSF)):
         ### PSF FWHM [rad]
         angl = np.linspace(0., gdat.maxmgangdata, 2000)  # [rad]
         psfn = gmodstat.psfnintp(angl)
@@ -9643,7 +9934,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
                 cntplenstemp[gdat.indxpixlrofi] = cntp['lens'][i, :, m]
                 cntplensgrad[i, :, m, :] = retr_gradmaps(gdat, cntplenstemp) * gdat.sizepixl
         
-        cntplensgradmgtd = np.sqrt(np.sum(cntplensgrad**2, axis=3))
+        cntplensgradmgtd = quadrature_sum(cntplensgrad, axis=3)
         cntplensgrad *= gdat.sizepixl
         indx = np.where(np.fabs(cntplensgrad) > 1. * gdat.sizepixl)
         cntplensgrad[indx] = np.sign(cntplensgrad[indx]) * 1. * gdat.sizepixl
@@ -9651,7 +9942,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
         if deflcurr is not None:
             deflcurr = np.asarray(deflcurr)
             if deflcurr.ndim == 2 and deflcurr.shape[1] == 2:
-                deflmgtd = np.sqrt(np.sum(deflcurr**2, axis=1))
+                deflmgtd = quadrature_sum(deflcurr, axis=1)
                 setattr(gmodstat, 'deflmgtd', deflmgtd)
         setattr(gmodstat, 'cntplensgrad', cntplensgrad)
         setattr(gmodstat, 'cntplensgradmgtd', cntplensgradmgtd)
@@ -9854,7 +10145,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
                     acut = np.asarray(gmodstat.dictelem[l]['acut'])
                     defs = np.asarray(gmodstat.dictelem[l]['defs'])
                     factmcutfromdefs = chalcedon_mod.retr_factmcutfromdefs(gmod.adissour, gmod.adislens, gmod.adislenssour, asca, acut) 
-                    masssubh = np.array([np.sum(factmcutfromdefs * defs)])
+                    masssubh = np.array([sum_of_products(factmcutfromdefs, defs)])
     
     ## derived variables as a function of other derived variables
     if gmod.numbpopl > 0:
@@ -9892,7 +10183,8 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
             dicttert[name] = np.zeros(gdat.numbbinspara.anglhalf)
             if 'isf' in name:
                 indxisfrtemp = int(name.split('isf')[1][0])
-            angl = np.sqrt((gdat.bctrpara.xposcartmesh - gmodstat.xposhost[indxisfrtemp])**2 + (gdat.bctrpara.yposcartmesh - gmodstat.yposhost[indxisfrtemp])**2).flatten()
+            angl = retr_gang(gdat.bctrpara.xposcartmesh - gmodstat.xposhost[indxisfrtemp],
+                             gdat.bctrpara.yposcartmesh - gmodstat.yposhost[indxisfrtemp]).flatten()
             for k in gdat.indxbinspara.anglhalf:
                 if name[4:8] == 'host':
                     convtemp = conv[:]
@@ -10022,7 +10314,7 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
             truedefl = getattr(truestat, 'defl', None)
             if thisdefl is not None and truedefl is not None:
                 deflresi = np.asarray(thisdefl) - np.asarray(truedefl)
-                deflresimgtd = np.sqrt(np.sum(deflresi**2, axis=1))
+                deflresimgtd = quadrature_sum(deflresi, axis=1)
                 setattr(gmodstat, 'deflresi', deflresi)
                 setattr(gmodstat, 'deflresimgtd', deflresimgtd)
 
@@ -10231,19 +10523,6 @@ def proc_samp(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
                             gmod.indxpara.genrelemtemp = gmod.namepara.genrelem[l].index(strgfeat)
                             if (gmod.scalpara.genrelem[l][gmod.indxpara.genrelemtemp] != 'gaus' and not gmod.scalpara.genrelem[l][gmod.indxpara.genrelemtemp].startswith('lnor')):
                                 raise Exception('')
-    # Final consistency guard for HST mock fitted states.
-    if boolinit and strgmodl == 'fitt' and strgstat == 'this' and gdat.typedata == 'simu' and gdat.typeexpr.startswith('HST_WFC3') and \
-                    hasattr(gdat, 'cntpdata') and hasattr(gmodstat, 'cntpresi') and hasattr(gmodstat, 'cntpmodl'):
-        cntpreco = np.asarray(gdat.cntpdata) - np.asarray(gmodstat.cntpresi)
-        cntpcurr = np.asarray(gmodstat.cntpmodl)
-        if cntpreco.shape == cntpcurr.shape:
-            meancurr = float(np.mean(cntpcurr)) if np.size(cntpcurr) > 0 else 0.
-            meanreco = float(np.mean(cntpreco)) if np.size(cntpreco) > 0 else 0.
-            if np.isfinite(meancurr) and np.isfinite(meanreco) and meancurr > 0. and meanreco > 0. and meancurr < 0.05 * meanreco:
-                gmodstat.cntpmodl = np.copy(cntpreco)
-                if gdat.typeverb > -1:
-                    print('Warning: enforced final fitted HST cntpmodl consistency from cntpdata-cntpresi.')
-
     stopchro(gdat, gdatmodi, 'tert')
 
 
@@ -10515,8 +10794,8 @@ def eval_modl(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
             numbsidecart = getattr(gdat, 'numbsidecart', int(np.sqrt(getattr(gdat, 'numbpixlcart', getattr(gdat, 'numbpixl', 1)))))
             blimx = np.linspace(-maxmgangdata, maxmgangdata, numbsidecart + 1)
             blimy = np.linspace(-maxmgangdata, maxmgangdata, numbsidecart + 1)
-            bctrx = (blimx[:-1] + blimx[1:]) / 2.
-            bctry = (blimy[:-1] + blimy[1:]) / 2.
+            bctrx = bin_centers_from_edges(blimx)
+            bctry = bin_centers_from_edges(blimy)
             indxsidemesh = np.meshgrid(np.arange(numbsidecart), np.arange(numbsidecart), indexing='ij')
             gdat.xposgrid = bctrx[indxsidemesh[0].flatten()]
             gdat.yposgrid = bctry[indxsidemesh[1].flatten()]
@@ -10622,6 +10901,21 @@ def eval_modl(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
             summgene(defl)
         stopchro(gdat, gdatmodi, 'deflextr')
     
+    field_psf = getattr(gmod, 'field_psf', None)
+    if field_psf is not None:
+        if not isinstance(field_psf, FieldDependentPSF) or gdat.typepixl != 'cart' or gmod.typeevalpsfn != 'kern':
+            raise ValueError('Field-dependent PSFs require a supplied model and Cartesian kernel evaluation')
+        if field_psf.output_shape != (gdat.numbener, gdat.numbdqlt):
+            raise ValueError('Field-dependent PSF energy and quality dimensions must match the data')
+        for name, bounds in zip(('xpos', 'ypos'), field_psf.field_bounds):
+            lower = getattr(gmod.minmpara, name)
+            upper = getattr(gmod.maxmpara, name)
+            if np.any(np.asarray(lower) < bounds[0]) or np.any(np.asarray(upper) > bounds[1]):
+                raise ValueError('Field-dependent PSF grid must cover the source position prior')
+        indxpsfp = getattr(gmod.indxpara, 'psfp', None)
+        if (indxpsfp is not None and np.size(indxpsfp)) or gdat.boolpenalpridiff:
+            raise ValueError('Field-dependent PSFs require fixed PSF parameters and no diffuse PSF-width prior')
+
     # Boolean flag to indicate that the object to convolve the image will be needed
     boolneedpsfnconv = gdat.typepixl == 'cart' and (gmod.typeevalpsfn == 'conv' or gmod.typeevalpsfn == 'full')
     
@@ -10643,14 +10937,16 @@ def eval_modl(gdat, gdatmodi, strgstat, strgmodl, boolinit=False):
                     if gmod.typemodlpsfn == 'singgaus':
                         sigm = psfp[i+m*gdat.numbener]
                     else:
-                        sigm = fwhm[i, m] / 2.355
+                        sigm = _gaussian_sigma_approx(fwhm[i, m])
                     psfnconv[mm][ii] = AiryDisk2DKernel(sigm / gdat.sizepixl)
         
         stopchro(gdat, gdatmodi, 'psfnconv')
     
     if (gmod.typeevalpsfn == 'kern' or gmod.typeevalpsfn == 'full') and gmod.numbpopl > 0:
         if strgmodl == 'true' or boolinit or gdat.boolmodipsfn:
-            if gdat.kernevaltype == 'ulip':
+            if field_psf is not None:
+                gmodstat.psfnintp = field_psf
+            elif gdat.kernevaltype == 'ulip':
                 gmodstat.psfnintp = PointSpreadFunction(gdat, psfp, gmod.typemodlpsfn)
                 if gdat.booldiag:
                     if not np.isfinite(gmodstat.psfnintp(0.05)).all():
@@ -11009,10 +11305,18 @@ def retr_lprielem(gdat, strgmodl, l, g, strgfeat, strgpdfn, paragenrscalfull, di
         lpri = np.sum(lpdfspatprioobjt(dictelem[l]['ypos'], dictelem[l]['xpos'], grid=False))
     if strgpdfn == 'powr':
         lpri = retr_lpripowrdist(gdat, strgmodl, dictelem[l][strgfeat], strgfeat, paragenrscalfull, l)
+    if strgpdfn == 'powrfix':
+        exponent = float(gdat.truefluxdistslop)
+        if exponent == -1.:
+            lpri = retr_lprilogtdist(gdat, strgmodl, dictelem[l][strgfeat], strgfeat)
+        else:
+            minm = getattr(gmod.minmpara, strgfeat)
+            maxm = getattr(gmod.maxmpara, strgfeat)
+            lpri = sum_log_density(pdfn_powr(dictelem[l][strgfeat], minm, maxm, -exponent))
     if strgpdfn == 'dpowslopbrek':
         lpri = retr_lpridpowdist(gdat, strgmodl, dictelem[l][strgfeat], strgfeat, paragenrscalfull, l)
     if strgpdfn == 'dsrcexpo':
-        lpri += -np.sum(np.sqrt((dictelem[l]['xpos'] - xpossour)**2 + (dictelem[l]['ypos'] - ypossour)**2) / \
+        lpri += -np.sum(retr_gang(dictelem[l]['xpos'] - xpossour, dictelem[l]['ypos'] - ypossour) / \
                                                                 getattr(gmod, 'dsrcdistsexppop%d' % l))
     if strgpdfn == 'tmpl':
         if strgpdfn.endswith('cons'):
@@ -11214,15 +11518,18 @@ def proc_finl(gdat=None, strgcnfg=None, strgpdfn='post', listnamevarbproc=None, 
                 timeinit = gdatinit.functime()
             
             for strgvarb in gdatinit.liststrgvarbarryflat:
-                for k in gdatinit.indxproc:
-                    if k == 0:
-                        shap = getattr(listgdatmodi[k], 'list' + strgpdfn + strgvarb).shape
-                        shap = [shap[0], gdatinit.numbproc] + list(shap[1:])
-                        temp = np.zeros(shap) - 1
-                    if len(shap) > 2:
-                        temp[:, k, :] = getattr(listgdatmodi[k], 'list' + strgpdfn + strgvarb)
-                    else:
-                        temp[:, k] = getattr(listgdatmodi[k], 'list' + strgpdfn + strgvarb)
+                arrays = [
+                    getattr(worker, 'list' + strgpdfn + strgvarb)
+                    for worker in listgdatmodi
+                ]
+                first_dimensions = [array.shape[0] for array in arrays]
+                common_length = min(first_dimensions)
+                trailing_shape = arrays[0].shape[1:]
+                if any(array.shape[1:] != trailing_shape for array in arrays):
+                    raise ValueError(f'Worker shapes disagree for {strgvarb}')
+                temp = np.zeros((common_length, gdatinit.numbproc, *trailing_shape)) - 1
+                for k, array in enumerate(arrays):
+                    temp[:, k] = array[:common_length]
                 setattr(gdatfinl, 'list' + strgpdfn + strgvarb, temp)
             
             if gdatfinl.typeverb > 0:
@@ -11471,7 +11778,7 @@ def proc_finl(gdat=None, strgcnfg=None, strgpdfn='post', listnamevarbproc=None, 
                 setattr(gdatfinl, strgpdfn + 'levipost', levipost)
             
             if strgpdfn == 'prio':
-                leviprio = np.log(np.mean(np.exp(listlliktotl)))
+                leviprio = logmeanexp(listlliktotl)
                 setattr(gdatfinl, strgpdfn + 'leviprio', leviprio)
             
         # parse the sample vector
@@ -11518,30 +11825,29 @@ def proc_finl(gdat=None, strgcnfg=None, strgpdfn='post', listnamevarbproc=None, 
             ## construct a condensed catalog of elements
             if gdatfinl.boolcondcatl and gdatfinl.fitt.numbpopl > 0:
                 listindxelemfull = getattr(gdatfinl, 'list' + strgpdfn + 'indxelemfull', [])
-                boolhaselem = False
-                for listindxelemsamp in listindxelemfull:
-                    for listindxelempopl in listindxelemsamp:
-                        if len(listindxelempopl) > 0:
-                            boolhaselem = True
-                            break
-                    if boolhaselem:
-                        break
-                
-                if boolhaselem:
+
+                if len(listindxelemfull) > 0:
+                    gdatfinl.condcatl_error = None
                     if gdatfinl.typeverb > 0:
                         print('Constructing a condensed catalog...')
                         timeinit = gdatfinl.functime()
 
                     try:
-                        retr_condcatl(gdatfinl)
+                        retr_condcatl(
+                            gdatfinl,
+                            coordinate_names=getattr(gdatfinl, 'condcatl_coordinate_names', ('xpos', 'ypos')),
+                            distance_maximum=getattr(gdatfinl, 'condcatl_distance_maximum', None),
+                        )
                     except Exception as excp:
+                        gdatfinl.condcatl_error = '%s: %s' % (type(excp).__name__, str(excp))
                         print('Warning: skipping condensed-catalog construction due to compatibility error: %s' % str(excp))
                 
                     if gdatfinl.typeverb > 0:
                         timefinl = gdatfinl.functime()
                         print('Done in %.3g seconds.' % (timefinl - timeinit))
                 else:
-                    print('Skipping condensed catalog construction because no posterior elements are available.')
+                    gdatfinl.condcatl_error = 'No posterior samples are available'
+                    print('Skipping condensed catalog construction because no posterior samples are available.')
 
             # construct lists of samples for each proposal type
             listindxproptype = getattr(gdatfinl, 'list' + strgpdfn + 'indxproptype')
@@ -12086,10 +12392,6 @@ def _plot_finl_lpdf_fallback(gdat, strgpdfn):
 
     if not hasattr(gdat, 'true') or gdat.true is None:
         gdat.true = tdpy.gdatstrt()
-    if not hasattr(gdat.true, 'lpritotl'):
-        gdat.true.lpritotl = 0.
-    if not hasattr(gdat.true, 'lliktotl'):
-        gdat.true.lliktotl = 0.
     if not hasattr(gdat, 'refr') or gdat.refr is None:
         gdat.refr = tdpy.gdatstrt()
     if not hasattr(gdat.refr, 'colr'):
@@ -12100,6 +12402,9 @@ def _plot_finl_lpdf_fallback(gdat, strgpdfn):
         return
 
     _plot_mcmc_log_probabilities(gdat, strgpdfn)
+    _plot_mcmc_likelihood_changes(gdat, strgpdfn)
+    _plot_mcmc_proposal_likelihood_changes(gdat, strgpdfn)
+    _plot_element_likelihood_differences(gdat, strgpdfn)
 
     for strgpdfntemp in ['lpritotl', 'lliktotl', 'lpostotl']:
         listname = 'list' + strgpdfn + strgpdfntemp
@@ -12110,18 +12415,22 @@ def _plot_finl_lpdf_fallback(gdat, strgpdfn):
             continue
         if strgpdfntemp == 'lpritotl':
             labl = r'$\ln P(M)$'
-        else:
+        elif strgpdfntemp == 'lliktotl':
             labl = r'$\ln P(D|M)$'
+        else:
+            labl = r'$\ln P(M|D)$'
         path = pathfinl + strgpdfntemp
-        _PCATMCMCCompat.plot_hist(path, varb, labl)
+        typefileplot = getattr(gdat, 'typefileplot', 'png')
+        _PCATMCMCCompat.plot_hist(path + '_hist', varb, labl, typefileplot=typefileplot)
         listvarbdraw = []
         listlabldraw = []
         listcolrdraw = []
-        if hasattr(gdat, 'typedata') and gdat.typedata == 'simu':
+        if hasattr(gdat, 'typedata') and gdat.typedata == 'simu' and hasattr(gdat.true, strgpdfntemp):
             listvarbdraw += [getattr(gdat.true, strgpdfntemp)]
             listlabldraw += ['True model']
             listcolrdraw += [gdat.refr.colr]
-        _PCATMCMCCompat.plot_trac(path, varb, labl, listvarbdraw=listvarbdraw, listlabldraw=listlabldraw, listcolrdraw=listcolrdraw)
+        _PCATMCMCCompat.plot_trac(path + '_trac', varb, labl, listvarbdraw=listvarbdraw,
+                      listlabldraw=listlabldraw, listcolrdraw=listcolrdraw, typefileplot=typefileplot)
 
 
 def _has_init_plot_outputs(gdat):
@@ -12136,6 +12445,11 @@ def _has_init_plot_outputs(gdat):
     patt = os.path.join(pathplotinit, '**', '*.' + typefileplot)
     listfile = glob.glob(patt, recursive=True)
     return len(listfile) > 0
+
+
+def should_make_animation_frames(gdat):
+    """Return whether per-sweep frame plots are required for an animation."""
+    return bool(getattr(gdat, 'makeanim', False)) and bool(getattr(gdat, 'boolmakeplotfram', False))
 
 
 def make_fold(gdat):
@@ -12181,7 +12495,7 @@ def make_fold(gdat):
                 continue
             if attr.startswith('pathinit') and not getattr(gdat, 'boolmakeplotinit', False):
                 continue
-            if 'fram' in attr and not getattr(gdat, 'boolmakeplotfram', False):
+            if 'fram' in attr and not should_make_animation_frames(gdat):
                 continue
             if os.path.basename(os.path.dirname(os.path.normpath(valu))) == 'lpac' or os.path.basename(os.path.normpath(valu)) == 'lpac':
                 continue
@@ -12334,7 +12648,7 @@ def retr_glc3(dglc, thet, phii):
     xpos = dglc * np.sin(thet) * np.cos(phii)
     ypos = dglc * np.sin(thet) * np.sin(phii)
     zpos = dglc * np.cos(thet)
-    dlos = np.sqrt(zpos**2 + xpos**2 + (8.5e3 - ypos)**2)
+    dlos = quadrature_components(zpos, xpos, 8.5e3 - ypos)
     xpos = np.arctan2(8.5e3 - ypos, xpos) - np.pi / 2
     ypos = np.arcsin(zpos / dlos)
    
@@ -12525,7 +12839,7 @@ def retr_sbrtsers(gdat, xposgrid, yposgrid, xpos, ypos, spec, size, ellp, angl, 
    
     xposrttr = (1. - ellp) * (np.cos(angl) * (xposgrid - xpos) - np.sin(angl) * (yposgrid - ypos))
     yposrttr = np.sin(angl) * (xposgrid - xpos) + np.cos(angl) * (yposgrid - ypos) 
-    angl = np.sqrt(xposrttr**2 + yposrttr**2)
+    angl = retr_gang(xposrttr, yposrttr)
     
     # interpolate pixel-convolved Sersic surface brightness
     if gdat.typesers == 'intp':
@@ -12607,6 +12921,8 @@ def _write_proposal_activity_animation(indxproptype, boolpropaccp, lablproptype,
     listlabl = [] if lablproptype is None else list(lablproptype)
     if not listlabl:
         return False
+    valid = (listindx >= 0) & (listindx < len(listlabl))
+    max_attempted = max(1, int(np.bincount(listindx[valid], minlength=len(listlabl)).max()))
 
     width = 960
     rowheight = 40
@@ -12622,7 +12938,6 @@ def _write_proposal_activity_animation(indxproptype, boolpropaccp, lablproptype,
         valid = (types >= 0) & (types < len(listlabl))
         attempted = np.bincount(types[valid], minlength=len(listlabl))
         accepted = np.bincount(types[valid & listaccp[:index + 1]], minlength=len(listlabl))
-        max_attempted = max(1, int(attempted.max()))
         image = Image.new('RGB', (width, height), (255, 255, 255))
         draw = ImageDraw.Draw(image)
         draw.text((14, 12), 'PCAT proposal activity', fill=(20, 20, 20), font=font)
@@ -12732,7 +13047,7 @@ def _proposal_residual_limit(gdat, data):
                 variance = variance.reshape(data.shape)
             else:
                 variance = np.maximum(data, 1.)
-    finite_variance = variance[np.isfinite(variance) & (variance > 0.)]
+    finite_variance = variance[finite_positive_mask(variance)]
     if finite_variance.size == 0:
         finite_variance = np.maximum(data[np.isfinite(data)], 1.)
     sigma = np.sqrt(finite_variance) if finite_variance.size else np.array([1.])
@@ -12987,7 +13302,18 @@ def _replot_animation_frames(gdat, snapshots, strgpdfn):
     context = deepcopy(gdat)
     context.boolplotelem = False
     context.lablsamp = getattr(context, 'lablsamp', 'Sample')
-    for snapshot in animation_states(snapshots):
+    recorded_states = animation_states(snapshots)
+    histogram_maxima = {}
+    for snapshot in recorded_states:
+        for population, catalog in enumerate(snapshot.get('dictelem', [])):
+            for feature in context.fitt.namepara.genrelem[population]:
+                if feature not in catalog or not hasattr(context.blimpara, feature):
+                    continue
+                bins = getattr(context.blimpara, feature)
+                counts = np.histogram(catalog[feature], bins=bins)[0]
+                key = (population, feature)
+                histogram_maxima[key] = max(histogram_maxima.get(key, 0), int(counts.max()))
+    for snapshot in recorded_states:
         worker = tdpy.gdatstrt()
         worker.cntrswep = snapshot['cntrswep']
         worker.this = tdpy.gdatstrt()
@@ -13009,10 +13335,43 @@ def _replot_animation_frames(gdat, snapshots, strgpdfn):
                 name = 'hist' + feature + 'pop%d' % population
                 bins = getattr(context.blimpara, feature)
                 setattr(worker.this, name, np.histogram(catalog[feature], bins=bins)[0])
+                limits = [0., max(1., 1.05 * histogram_maxima[(population, feature)])]
                 plot_gene(context, worker, 'this', 'fitt', strgpdfn, name, 'bctr' + feature,
                           histodim=True, boolhistprio=False, nameinte='histodim/',
                           lablxdat=getattr(context.fitt.labltotlpara, feature + 'pop%d' % population, feature),
-                          lablydat='Number of sources', limtxdat=[bins[0], bins[-1]])
+                          lablydat='Number of sources', limtxdat=[bins[0], bins[-1]],
+                          limtydat=limits, include_artist_limits=True)
+
+
+def _cleanup_animation_frames(pathfram, frame_paths):
+    """Remove assembled frames and their empty directories."""
+    for frame_path in frame_paths:
+        Path(frame_path).unlink()
+    for directory, _, _ in os.walk(pathfram, topdown=False):
+        try:
+            Path(directory).rmdir()
+        except OSError:
+            pass
+
+
+def _animation_matches_frames(animation_path, frame_paths):
+    """Require exact decoded RGB frames before reusing an existing GIF."""
+    from PIL import Image, ImageChops
+
+    try:
+        with Image.open(animation_path) as animation:
+            if getattr(animation, 'n_frames', 1) != len(frame_paths):
+                return False
+            for index, frame_path in enumerate(frame_paths):
+                animation.seek(index)
+                with Image.open(frame_path) as frame:
+                    expected = frame.convert('RGB')
+                    actual = animation.convert('RGB')
+                    if expected.size != actual.size or ImageChops.difference(expected, actual).getbbox():
+                        return False
+    except (OSError, EOFError, ValueError):
+        return False
+    return True
 
 
 def proc_anim(strgcnfg, pathbase=None, replot=False):
@@ -13050,6 +13409,8 @@ def proc_anim(strgcnfg, pathbase=None, replot=False):
                 key = (pathrela, match.group(1))
                 dictpathfram.setdefault(key, []).append((int(match.group(2)), os.path.join(pathroot, namefile)))
 
+        generated_animation = False
+        assembled_frames = set()
         proposal_sequence = None
         if strgpdfn == 'post' and gdatfinlpost is not None:
             listsequence = []
@@ -13077,9 +13438,12 @@ def proc_anim(strgcnfg, pathbase=None, replot=False):
                 continue
             pathanimextn = pathanim if pathrela == '.' else os.path.join(pathanim, pathrela)
             make_directory(pathanimextn)
-            namegiff = os.path.join(pathanimextn, name + '.gif')
+            namegiff = prefix_visual_filename(os.path.join(pathanimextn, name + '.gif'))
             if os.path.exists(namegiff) and os.path.getmtime(namegiff) >= max(
                     os.path.getmtime(frame_path) for _, frame_path in listfram):
+                if _animation_matches_frames(namegiff, [frame_path for _, frame_path in sorted(listfram)]):
+                    generated_animation = True
+                    assembled_frames.update(frame_path for _, frame_path in listfram)
                 continue
             listimag = []
             for _, pathframtemp in sorted(listfram):
@@ -13088,6 +13452,8 @@ def proc_anim(strgcnfg, pathbase=None, replot=False):
                     listimag.append(imag.convert('RGB'))
             print('Writing to %s...' % namegiff)
             listimag[0].save(namegiff, save_all=True, append_images=listimag[1:], duration=200, loop=0)
+            generated_animation = True
+            assembled_frames.update(frame_path for _, frame_path in listfram)
 
         if proposal_sequence is not None and hasattr(gdatfinlpost, 'listpostindxproptype'):
             from PIL import ImageDraw, ImageFont
@@ -13118,7 +13484,7 @@ def proc_anim(strgcnfg, pathbase=None, replot=False):
                     font=ImageFont.load_default(),
                 )
                 listimag.append(frame)
-            pathanimproptype = os.path.join(pathanim, 'proposal_sequence.gif')
+            pathanimproptype = prefix_visual_filename(os.path.join(pathanim, 'proposal_sequence.gif'))
             print('Writing to %s...' % pathanimproptype)
             listimag[0].save(
                 pathanimproptype,
@@ -13127,6 +13493,7 @@ def proc_anim(strgcnfg, pathbase=None, replot=False):
                 duration=200,
                 loop=0,
             )
+            generated_animation = True
 
         if strgpdfn == 'post' and gdatfinlpost is not None and \
                 hasattr(gdatfinlpost, 'listpostindxproptype') and \
@@ -13135,12 +13502,15 @@ def proc_anim(strgcnfg, pathbase=None, replot=False):
             if lablproptype is None:
                 nameproptype = getattr(gdatfinlpost, 'nameproptype', None)
                 lablproptype = [] if nameproptype is None else _retr_proposal_type_labels(nameproptype)
-            _write_proposal_activity_animation(
+            generated_animation = _write_proposal_activity_animation(
                 gdatfinlpost.listpostindxproptype,
                 gdatfinlpost.listpostboolpropaccp,
                 lablproptype,
-                os.path.join(pathanim, 'proposal_activity.gif'),
-            )
+                prefix_visual_filename(os.path.join(pathanim, 'proposal_activity.gif')),
+            ) or generated_animation
+
+        if generated_animation:
+            _cleanup_animation_frames(pathfram, assembled_frames)
     
     filestat = open_narr(pathoutpcnfg + 'stat.txt', 'a')
     filestat.write('animfinl written.\n')
@@ -14017,6 +14387,15 @@ def plot_infopvks(gdat, gdatprio, name, namefull, nameseco=None):
         _PCATMCMCCompat.plot_plot(pathpdfn, xdat, ydat, lablxdat, lablydat, scal, colr=['k', 'k'], linestyl=['-', '--'], legd=legd, titl=titl)
 
 
+def _plot_scalar_parameter(gdat, strgpdfn, name, values, label, **kwargs):
+    run_tag = getattr(gdat, 'strgcnfg', None)
+    typefileplot = getattr(gdat, 'typefileplot', 'png')
+    for kind, plot in [('trac', _PCATMCMCCompat.plot_trac), ('hist', _PCATMCMCCompat.plot_hist)]:
+        filename = '_'.join(str(part) for part in (name, strgpdfn, kind, run_tag) if part)
+        directory = getattr(gdat, 'path' + strgpdfn + 'finlvarbscal' + kind)
+        plot(os.path.join(directory, filename), values, label, typefileplot=typefileplot, **kwargs)
+
+
 def plot_finl(gdat=None, gdatprio=None, strgcnfg=None, strgpdfn='post', gdatsimu=None, booltile=None):
     
     if gdat.typeverb > 0:
@@ -14277,12 +14656,9 @@ def plot_finl(gdat=None, gdatprio=None, strgcnfg=None, strgpdfn='post', gdatsimu
                     scale = str(gmod.scalpara.genr[index])
                     maximum_likelihood = gdat.mlikparagenrscalfull[index]
                     truepara = _retr_true_parameter_value(gdat, name)
-                    path = getattr(gdat, 'path' + strgpdfn + 'finlvarbscaltrac') + name
-                    _PCATMCMCCompat.plot_trac(path, values, label, truepara=truepara, scalpara=scale,
-                                        listvarbdraw=[maximum_likelihood])
-                    path = getattr(gdat, 'path' + strgpdfn + 'finlvarbscalhist') + name
-                    _PCATMCMCCompat.plot_hist(path, values, label, truepara=truepara, scalpara=scale,
-                                        listvarbdraw=[maximum_likelihood])
+                    _plot_scalar_parameter(gdat, strgpdfn, name, values, label,
+                                           truepara=truepara, scalpara=scale,
+                                           listvarbdraw=[maximum_likelihood])
     
     if gdat.typeverb > 0:
         print('Scalar variables...')
@@ -14310,10 +14686,8 @@ def plot_finl(gdat=None, gdatprio=None, strgcnfg=None, strgpdfn='post', gdatsimu
                 raise Exception('')
         
         mlik = getattr(gdat, 'mlik' + name)
-        path = getattr(gdat, 'path' + strgpdfn + 'finlvarbscaltrac') + name
-        _PCATMCMCCompat.plot_trac(path, listvarb, labltotl, truepara=truepara, scalpara=scal, listvarbdraw=[mlik], listlabldraw=[''], listcolrdraw=['r'])
-        path = getattr(gdat, 'path' + strgpdfn + 'finlvarbscalhist') + name
-        _PCATMCMCCompat.plot_hist(path, listvarb, labltotl, truepara=truepara, scalpara=scal, listvarbdraw=[mlik], listlabldraw=[''], listcolrdraw=['r'])
+        _plot_scalar_parameter(gdat, strgpdfn, name, listvarb, labltotl, truepara=truepara,
+                       scalpara=scal, listvarbdraw=[mlik], listlabldraw=[''], listcolrdraw=['r'])
        
         for nameseco in listnamescal[indxname + 1:]:
             namereqrseco = ['scal' + nameseco, 'list' + strgpdfn + nameseco, 'mlik' + nameseco]
@@ -14398,7 +14772,7 @@ def plot_finl(gdat=None, gdatprio=None, strgcnfg=None, strgpdfn='post', gdatsimu
         gdat.numbproc, gdat.numbswep
     )
     memory_by_sweep = np.mean(memory_by_chain, axis=0)
-    if np.any(np.isfinite(memory_by_sweep) & (memory_by_sweep > 0.)):
+    if np.any(finite_positive_mask(memory_by_sweep)):
         axis.plot(gdat.indxswep, memory_by_sweep / float(2**30))
     else:
         axis.text(0.5, 0.5, 'Memory measurements unavailable', ha='center', va='center', transform=axis.transAxes)
@@ -14670,11 +15044,11 @@ def plot_pdfntotlflux():
     alph = 0.5
     
     binssing = np.linspace(minm, maxm, numbvarb + 1)
-    meansing = (binssing[:-1] + binssing[1:]) / 2.
+    meansing = bin_centers_from_edges(binssing)
     deltsing = binssing[1:] - binssing[:-1]
     
     binsdoub = np.linspace(2. * minm, 2. * maxm, 2 * numbvarb)
-    meandoub = (binsdoub[:-1] + binsdoub[1:]) / 2.
+    meandoub = bin_centers_from_edges(binsdoub)
     deltdoub = binsdoub[1:] - binsdoub[:-1]
     
     blim = np.linspace(minm, 2. * maxm, 2 * numbvarb + 1)
@@ -14728,6 +15102,7 @@ def savefigr(gdat, gdatmodi, figr, path):
     #    gdatmodi.lock.acquire()
     #    print 'Process %d acquiring the lock...' % gdatmodi.indxprocwork 
     
+    path = prefix_visual_filename(path)
     pathfold = os.path.dirname(path)
     if pathfold != '':
         os.makedirs(pathfold, exist_ok=True)
@@ -14870,7 +15245,8 @@ def plot_gene(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgydat, strgxdat, 
                      indxrefrplot=None, indxydat=None, strgindxydat=None, indxxdat=None, strgindxxdat=None, plottype='none', \
                      meanxdat=None, \
                      scal=None, scalxdat=None, scalydat=None, limtxdat=None, limtydat=None, omittrue=False, nameinte='', \
-                     lablxdat='', lablydat='', histodim=False, offslegd=None, booltdim=False, ydattype='totl', boolhistprio=True):
+                     lablxdat='', lablydat='', histodim=False, offslegd=None, booltdim=False, ydattype='totl', boolhistprio=True, \
+                     include_artist_limits=False):
    
     gmod = getattr(gdat, strgmodl)
     gmodstat = getattr(gmod, strgstat)
@@ -14926,7 +15302,7 @@ def plot_gene(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgydat, strgxdat, 
         if histodim:
             binsxdat = getattr(gdat.blimpara, strgxdat[4:])
             deltxdat = np.diff(binsxdat)
-            xdattemp = 0.5 * (binsxdat[:-1] + binsxdat[1:])
+            xdattemp = bin_centers_from_edges(binsxdat)
    
     if strgmodl == 'fitt':
         if boolelem:
@@ -15044,9 +15420,8 @@ def plot_gene(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgydat, strgxdat, 
             else:
                 axis.plot(xdat, ydat, color=colr, label=labl, alpha=gdat.alphline)
                            
-            if histodim:
-                if typehist == 'histcorrreca':
-                    reca = getattr(gdat.true, 'reca' + strgydat[4:])
+            if histodim and typehist == 'histcorrreca':
+                reca = getattr(gdat.true, 'reca' + strgydat[4:])
                 axis.plot(xdattemp, 10. * reca, color='purple', label='PTFN', alpha=gdat.alphline)
 
             if not boolelem:
@@ -15134,7 +15509,13 @@ def plot_gene(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, strgydat, strgxdat, 
     else:
         axis.set_xlim([np.amin(xdat), np.amax(xdat)])
     if limtydat is not None:
-        axis.set_ylim([limtydat[0], limtydat[1]])
+        lower, upper = limtydat
+        if include_artist_limits:
+            data_lower, data_upper = axis.dataLim.intervaly
+            if np.isfinite(data_lower) and np.isfinite(data_upper):
+                lower = min(lower, 1.05 * data_lower)
+                upper = max(upper, 1.05 * data_upper)
+        axis.set_ylim([lower, upper])
     else:
         axis.set_ylim([np.amin(ydat), np.amax(ydat)])
     
@@ -15285,7 +15666,14 @@ def plot_scatcntp(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, indxdqltplot, in
 
     if indxenerplot is None and gdat.numbpixl == 1 and gdat.numbener > 1:
         xener = np.asarray(gdat.bctrpara.ener)
-        if gdat.typeexpr == 'fire':
+        profiles = getattr(gmod, 'spectype', ())
+        time_series = profiles is not None and len(profiles) > 0 and all(
+            profile in FLARE_PROFILE_PARAMETERS or profile in ROTATING_SPOT_PARAMETERS
+            for profile in profiles
+        )
+        if time_series:
+            lablxaxi = 'Time'
+        elif gdat.typeexpr == 'fire':
             xener = 1e-6 * xener
             lablxaxi = r'$1 / \lambda$ [$\mu$m$^{-1}$]'
         else:
@@ -15293,14 +15681,17 @@ def plot_scatcntp(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, indxdqltplot, in
         cntpdata = gdat.cntpdata[:, 0, indxdqltplot]
         cntpmodl = ydat.reshape(gdat.numbener)
         colrmodl = 'tab:blue'
-        axis.step(xener, cntpdata, where='mid', color='black', label='Data')
+        axis.plot(xener, cntpdata, marker='.', linestyle='none', color='black', label='Data')
         if strgstat == 'pdfn':
-            axis.errorbar(xener, cntpmodl, yerr=np.asarray(yerr).reshape(gdat.numbener), marker='o', \
+            yerr = np.asarray(yerr).reshape(-1, gdat.numbener)
+            if yerr.shape[0] == 1:
+                yerr = yerr[0]
+            axis.errorbar(xener, cntpmodl, yerr=yerr, marker='o', \
                           markersize=3, color=colrmodl, capsize=3, label='Model')
         else:
             axis.plot(xener, cntpmodl, lw=1.8, color=colrmodl, label='Model')
 
-        enerfact = 1e-6 if gdat.typeexpr == 'fire' else 1.
+        enerfact = 1e-6 if gdat.typeexpr == 'fire' and not time_series else 1.
         limtener = (np.amin(xener), np.amax(xener))
         if gdat.typedata == 'simu' and hasattr(gdat, 'refr') and hasattr(gdat.refr, 'dictelem'):
             boollabl = True
@@ -15325,7 +15716,7 @@ def plot_scatcntp(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, indxdqltplot, in
                                          label='Fitted line' if boollabl else None)
                             boollabl = False
         axis.set_xlabel(lablxaxi)
-        axis.set_ylabel('Counts per spectral bin')
+        axis.set_ylabel('Counts per time bin' if time_series else 'Counts per spectral bin')
         if strgstat == 'this' and gdatmodi is not None and hasattr(gdatmodi, 'cntrswep'):
             from .plotting import animation_phase_label
             axis.set_title(
@@ -15355,7 +15746,7 @@ def plot_scatcntp(gdat, gdatmodi, strgstat, strgmodl, strgpdfn, indxdqltplot, in
         gdat.limtcntpdata = [gdat.blimpara.cntpdata[0], gdat.blimpara.cntpdata[-1]]
     else:
         cntpplot = np.concatenate((np.ravel(xdat), np.ravel(ydat)))
-        cntpplot = cntpplot[np.isfinite(cntpplot) & (cntpplot > 0.)]
+        cntpplot = cntpplot[finite_positive_mask(cntpplot)]
         if cntpplot.size > 0:
             gdat.limtcntpdata = [0.8 * np.amin(cntpplot), 1.2 * np.amax(cntpplot)]
         else:
@@ -16539,6 +16930,12 @@ def init( \
         raise TypeError('dictglob must be a dictionary of initialization overrides.')
     for attr, valu in gdat.dictglob.items():
         setattr(gdat, attr, valu)
+    gdat.condcatl_coordinate_names = _validate_condcatl_configuration(
+        getattr(gdat, 'condcatl_coordinate_names', ('xpos', 'ypos')),
+        getattr(gdat, 'condcatl_distance_maximum', None),
+    )
+    if 'condcatl_coordinate_names' in gdat.dictglob:
+        gdat.dictglob['condcatl_coordinate_names'] = gdat.condcatl_coordinate_names
     gdat.boolvaridatauser = (
         getattr(gdat, 'boolvaridatauser', False)
         or gdat.dictglob.get('varidata') is not None
@@ -16636,7 +17033,7 @@ def init( \
         elif gdat.typeexpr == 'tess':
             gdat.anglfact = 60 * 180. / np.pi
         elif gdat.typeexpr == 'sdss' or gdat.typeexpr == 'chan' or gdat.typeexpr.startswith('HST'):
-            gdat.anglfact = 3600 * 180. / np.pi
+            gdat.anglfact = arcseconds_per_radian()
         else:
             gdat.anglfact = 1.
     if not hasattr(gdat, 'numbpixlfull') or gdat.numbpixlfull is None:
@@ -16764,7 +17161,7 @@ def init( \
         elif gdat.typeexpr == 'tess':
             gdat.anglfact = 60 * 180. / np.pi
         elif gdat.typeexpr == 'sdss' or gdat.typeexpr == 'chan' or gdat.typeexpr.startswith('HST'):
-            gdat.anglfact = 3600 * 180. / np.pi
+            gdat.anglfact = arcseconds_per_radian()
         else:
             gdat.anglfact = 1.
     if not hasattr(gdat, 'strgexprname'):
@@ -16839,7 +17236,7 @@ def init( \
     gdat.pathoutpcnfg = retr_pathoutpcnfg(gdat.pathbase, gdat.strgcnfg)
 
     # physical constants
-    gdat.prsccmtr = 3.086e18
+    gdat.prsccmtr = rounded_parsec_cm()  # [cm / pc]
     gdat.ergsgevv = 624.151
         
     gdat.listnamepdir = ['forw', 'reve']
@@ -17511,7 +17908,7 @@ def init( \
             if gdat.true.numbpopl > 0 and 'elin' in gdat.refr.dictelem[0]:
                 gdat.refrelin = [gdat.refr.dictelem[0]['elin']]
                 if gdat.anglassc is None:
-                    gdat.anglassc = 2. * np.median(np.diff(gdat.bctrpara.ener)) / np.median(gdat.bctrpara.ener)
+                    gdat.anglassc = 2. * median_spacing(gdat.bctrpara.ener) / np.median(gdat.bctrpara.ener)
 
             init_stat(gdat)
 
@@ -17694,7 +18091,7 @@ def init( \
                             # spatial template for the catalog prior
                             gdat.pdfnspatpriotemp = np.zeros((gdat.numbsidecart + 1, gdat.numbsidecart + 1))
                             for k in range(gdat.numbspatprio):
-                                gdat.pdfnspatpriotemp[:] += 1. / np.sqrt(2. * np.pi) / gdat.stdvspatprio * \
+                                gdat.pdfnspatpriotemp[:] += 1. / standard_gaussian_integral(use_numpy=True) / gdat.stdvspatprio * \
                                                                     exp(-0.5 * (gdat.blimpara.xposcartmesh - gdat.xposprio[k])**2 / gdat.stdvspatprio**2) * \
                                                                     exp(-0.5 * (gdat.blimpara.yposcartmesh - gdat.yposprio[k])**2 / gdat.stdvspatprio**2)
                         gdat.pdfnspatpriotemp /= np.amax(gdat.pdfnspatpriotemp)
@@ -17876,7 +18273,7 @@ def init( \
     
         # list of variables for which the posterior is collected at each proposal
         try:
-            gdat.liststrgvarbarryswep = ['memoresi', 'accpprob', 'accplprb', 'boolpropfilt', 'boolpropaccp', 'indxproptype', 'amplpert', 'facttmpr']
+            gdat.liststrgvarbarryswep = ['memoresi', 'accpprob', 'accplprb', 'boolpropfilt', 'boolpropaccp', 'indxproptype', 'amplpert', 'facttmpr', 'deltllikprop']
             for namechro in gdat.listnamechro:
                 gdat.liststrgvarbarryswep += ['chro' + namechro]
             gdat.liststrgvarbarryswep += ['ltrp']
@@ -17893,7 +18290,7 @@ def init( \
         # write the numpy RNG state to file
         try:
             with open_narr(gdat.pathoutpcnfg + 'stat.p', 'wb') as thisfile:
-                pickle.dump(np.random.get_state(), thisfile)
+                dump_pickle(np.random.get_state(), thisfile)
         except (AttributeError, KeyError, IndexError):
             pass
         
@@ -18049,8 +18446,8 @@ def init( \
                 if not hasattr(gdat, 'xposgrid') or not hasattr(gdat, 'yposgrid'):
                     blimx = np.linspace(-gdat.maxmgangdata, gdat.maxmgangdata, gdat.numbsidecart + 1)
                     blimy = np.linspace(-gdat.maxmgangdata, gdat.maxmgangdata, gdat.numbsidecart + 1)
-                    bctrx = (blimx[:-1] + blimx[1:]) / 2.
-                    bctry = (blimy[:-1] + blimy[1:]) / 2.
+                    bctrx = bin_centers_from_edges(blimx)
+                    bctry = bin_centers_from_edges(blimy)
                     indxsidemesh = np.meshgrid(np.arange(gdat.numbsidecart), np.arange(gdat.numbsidecart), indexing='ij')
                     xposgrid = bctrx[indxsidemesh[0].flatten()]
                     yposgrid = bctry[indxsidemesh[1].flatten()]
@@ -18080,6 +18477,25 @@ def init( \
                 setp_modlemis_finl(gdat, strgmodl='fitt')
             if gdat.fitt.numbparagenrbase == 0 and gdat.fitt.numbpopl == 0:
                 raise RuntimeError('No fitting parameters configured; cannot run MCMC. Provide a non-empty fitting model.')
+        if gdat.boolcondcatl and gdat.condcatl_coordinate_names != ('xpos', 'ypos'):
+            for population in gdat.fitt.indxpopl:
+                number = len(gdat.fitt.this.indxelemfull[population])
+                if number:
+                    catalog = gdat.fitt.this.dictelem[population]
+                    for name in gdat.condcatl_coordinate_names:
+                        if name not in catalog or np.shape(catalog[name]) != (number,):
+                            raise ValueError('Condensation coordinate %r is unavailable in population %d.' % (name, population))
+        if hasattr(gdat, '_fixed_initial_by_chain'):
+            values = np.asarray(gdat._fixed_initial_by_chain)
+            if (gdat.typeexpr != 'gener' or gdat.fitt.numbpopl != 0
+                    or values.shape != (gdat.numbproc, gdat.fitt.numbparagenrbase)
+                    or values.dtype.kind not in 'iuf' or not np.isfinite(values).all()):
+                raise ValueError('Chain initial values must match the worker and parameter counts.')
+            unit_values = np.array([[cdfn_paragenrscalbase(gdat, 'fitt', value, index)
+                                     for index, value in enumerate(row)] for row in values])
+            if not np.isfinite(unit_values).all() or np.any((unit_values <= 0.) | (unit_values >= 1.)):
+                raise ValueError('Chain initial values must map strictly inside the prior support.')
+            gdat._fixed_initial_unit_by_chain = unit_values
         
         if gdat.typeverb > 0:
             print('Writing the global state to the disc before spawning workers...')
@@ -18789,7 +19205,7 @@ def opti_hess(gdat, gdatmodi):
     numbdoffefff = gmod.numbparagenrbase
     if gmod.numbpopl > 0:
         numbdoffefff += gmod.numbparagenrelempopl * 10
-    gdatmodi.stdpmatr = np.sqrt(1. / gdatmodi.hess) / np.sqrt(numbdoffefff)
+    gdatmodi.stdpmatr = uncertainty_from_inverse_variance(gdatmodi.hess) / np.sqrt(numbdoffefff)
     
     if (gdatmodi.stdpmatr == 0).any():
         raise Exception('')
@@ -18876,6 +19292,9 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
     gdatmodi.indxprocwork = indxprocwork
     
     gdatmodi.this = gdat.fitt.this
+    if hasattr(gdat, '_fixed_initial_by_chain'):
+        gdatmodi.this.paragenrscalfull = gdat._fixed_initial_by_chain[indxprocwork].copy()
+        gdatmodi.this.paragenrunitfull = gdat._fixed_initial_unit_by_chain[indxprocwork].copy()
 
     # path of gdatmodi
     gdatmodi.pathgdatmodi = gdat.pathoutpcnfg + 'gdatmodi%04d' % gdatmodi.indxprocwork + gdat.strgpdfn
@@ -18899,6 +19318,9 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
             gdat.liststrgvarbarryswep.append('logprob')
         gdatmodi.this.logprob = np.array([gdatmodi.this.lliktotl, gdatmodi.this.lpritotl,
                                         gdatmodi.this.lliktotl + gdatmodi.this.lpritotl], dtype=float).reshape(3)
+        if 'deltllikprop' not in gdat.liststrgvarbarryswep:
+            gdat.liststrgvarbarryswep.append('deltllikprop')
+        gdatmodi.this.deltllikprop = np.array([np.nan])
         gdat.liststrgvarbarrysamp = []
         gdat.liststrgvarblistsamp = []
         for strg, valu in gdatmodi.this.__dict__.items():
@@ -19044,6 +19466,11 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
     gdatmodi.numbsampactl = 0
     gdatmodi.boolstopconv = False
     gdatmodi.numbpropstdp = np.zeros(gdat.numbstdp, dtype=int)
+    burn_count = 0
+    burn_mean = None
+    if gdat.boolmakeplot and gdat.numbburn >= 2 and gmod.numbparagenrbase > 0:
+        burn_mean = np.zeros(gmod.numbparagenrbase)
+        burn_sum_products = np.zeros((gmod.numbparagenrbase, gmod.numbparagenrbase))
     
     while gdatmodi.cntrswep < gdat.numbswep:
         if gdat.numbswep > 0 and gdatmodi.cntrswep % max(1, gdat.numbswep // 10) == 0:
@@ -19289,7 +19716,8 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
             initchro(gdat, gdatmodi, 'proc')
             proc_samp(gdat, gdatmodi, 'next', 'fitt')
             stopchro(gdat, gdatmodi, 'proc')
-        
+
+            gdatmodi.this.deltllikprop[0] = gdatmodi.next.lliktotl - gdatmodi.this.lliktotl
             calc_probprop(gdat, gdatmodi)
             
             if gdat.booldiag:
@@ -19337,11 +19765,12 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
                 print('gdatmodi.this.accplprb')
                 print(gdatmodi.this.accplprb)
         else:
+            gdatmodi.this.deltllikprop[0] = np.nan
             gdatmodi.this.accplprb = -np.inf
             gdatmodi.this.accpprob[0] = 0.
     
         # accept or reject the proposal
-        booltemp = gdatmodi.this.accpprob[0] >= np.random.rand()
+        booltemp = _accept_proposal(gdatmodi.this.accpprob[0])
 
         if gdat.boolmakeanimprop and gdatmodi.indxprocwork == 0:
             pathproposal = os.path.join(
@@ -19544,6 +19973,22 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
             
         # save the execution time for the sweep before it is persisted below
         stopchro(gdat, gdatmodi, 'totl')
+
+        if burn_mean is not None and gdatmodi.boolburn:
+            burn_values = gdatmodi.this.paragenrunitfull[gmod.indxpara.genrbase]
+            burn_count, burn_mean, burn_sum_products = _update_burn_covariance(
+                burn_count, burn_mean, burn_sum_products, burn_values,
+            )
+            if burn_count == gdat.numbburn:
+                covariance = (burn_sum_products + burn_sum_products.T) / (2. * (burn_count - 1))
+                pathopti = os.path.join(gdat.pathplotcnfg, gdat.strgpdfn, 'opti')
+                make_directory(pathopti)
+                output_path = os.path.join(pathopti, 'burn_in_sample_covariance%d' % indxprocwork)
+                staterand = np.random.get_state()
+                try:
+                    _plot_burn_in_covariance(covariance, gmod.namepara.genrbase, output_path, gdat.typefileplot)
+                finally:
+                    np.random.set_state(staterand)
         
         ## variables to be saved for each sweep
         gdatmodi.this.logprob = np.array([gdatmodi.this.lliktotl, gdatmodi.this.lpritotl,
@@ -19607,9 +20052,10 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
                     print(gdatmodi.this.paragenrscalfull[gmod.indxpara.meanelem])
                 for l in gmod.indxpopl:
                     if gmod.nameparagenrelemampl[l] == 'flux' and gmod.typeprioflux[l] == 'powr' or gmod.nameparagenrelemampl[l] != 'flux':
-                        print('Log-slope of the amplitude parameter distribution, population %d:' % l)
-                        indxparagenrbase = getattr(gmod.indxpara, 'slopprio' + gmod.nameparagenrelemampl[l] + 'pop%d' % l)
-                        print(gdatmodi.this.paragenrscalfull[indxparagenrbase])
+                        indxparagenrbase = getattr(gmod.indxpara, 'slopprio' + gmod.nameparagenrelemampl[l] + 'pop%d' % l, None)
+                        if indxparagenrbase is not None:
+                            print('Log-slope of the amplitude parameter distribution, population %d:' % l)
+                            print(gdatmodi.this.paragenrscalfull[indxparagenrbase])
                     else:
                         print('Flux distribution break:')
                         print(gdatmodi.this.paragenrscalfull[getattr(gmod.indxpara, 'brek' + gmod.nameparagenrelemampl[l] + 'pop%d' % l)])
@@ -19630,8 +20076,12 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
                     print('Reference Population %d, Fitting Population %d' % (q, l))
                     #print('Total:')
                     #print(getattr(gdatmodi.this, 'cmpl' + namevarb))
-                    print('Binned in significance feature:')
-                    print(getattr(gdatmodi.this, 'cmpl' + gdat.refr.namepara.elemsign[q] + 'pop%d' % q))
+                    significance = getattr(gdat.refr.namepara, 'elemsign', ())
+                    if q < len(significance):
+                        name = 'cmpl' + significance[q] + 'pop%d' % q
+                        if hasattr(gdatmodi.this, name):
+                            print('Binned in significance feature:')
+                            print(getattr(gdatmodi.this, name))
                 print('False discovery rate')
                 for l in gmod.indxpopl:
                     if gdat.fitt.this.numbelem[l] == 0:
@@ -19640,8 +20090,12 @@ def work(pathoutpcnfg, lock, strgpdfn, indxprocwork, convshare=None):
                     print('Fitting population %d, Reference Population %d' % (l, q))
                     #print('Total:')
                     #print(getattr(gdatmodi.this, 'fdis' + namevarb))
-                    print('Binned in significance feature:')
-                    print(getattr(gdatmodi.this, 'fdis' + gdat.fitt.namepara.elemsign[l] + 'pop%d' % l))
+                    significance = getattr(gdat.fitt.namepara, 'elemsign', ())
+                    if l < len(significance):
+                        name = 'fdis' + significance[l] + 'pop%d' % l
+                        if hasattr(gdatmodi.this, name):
+                            print('Binned in significance feature:')
+                            print(getattr(gdatmodi.this, name))
     
             print('gdatmodi.this.lliktotl')
             print(gdatmodi.this.lliktotl)

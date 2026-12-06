@@ -18,10 +18,9 @@ on the number of planets target the same result; finite runs can disagree throug
 from tdpy.verbosity import print
 
 import argparse
-from datetime import datetime, timezone
-import hashlib
 import json
 from tdpy.cli import add_plot_arguments
+from tdpy.serialization import file_sha256
 import time
 from pathlib import Path
 
@@ -29,7 +28,13 @@ import dynesty
 import emcee
 import matplotlib.pyplot as plt
 import numpy as np
+from pcat.diagnostics import catalog_count_probabilities
 from pcat.demo import configure_example_style, save_example_figure
+from pcat.radial_velocity import retr_rvelplan
+
+from tdpy.exoplanet import unwrapped_orbital_angle
+from tdpy.paths import utc_second_timestamp, validate_roundtrip_second_timestamp
+from tdpy.statistics import effective_weight_sample_size, normalize_log_weights, sum_squared_normalized_residuals
 
 EXAMPLE_PATH = Path(__file__).resolve().parent
 RUN_NAME = EXAMPLE_PATH.name
@@ -48,7 +53,7 @@ def simulate_data(seed=7):
     """Return simulated epochs [d] and velocities [m s^-1]."""
     rng = np.random.default_rng(seed)
     time_obs = np.sort(rng.uniform(0.0, 30.0, 40))  # [d]
-    velocity = TRUTH[0] * np.sin(2.0 * np.pi * time_obs / TRUTH[1] + TRUTH[2])
+    velocity = TRUTH[0] * np.sin(unwrapped_orbital_angle(time_obs, TRUTH[1]) + TRUTH[2])
     return time_obs, velocity + rng.normal(0.0, NOISE, time_obs.size)
 
 
@@ -62,8 +67,8 @@ class Likelihood:
 
     def __call__(self, values):
         self.count += 1
-        model = values[0] * np.sin(2.0 * np.pi * self.time_obs / values[1] + values[2])
-        return -0.5 * np.sum(((self.velocity - model) / NOISE) ** 2)
+        model = values[0] * np.sin(unwrapped_orbital_angle(self.time_obs, values[1]) + values[2])
+        return -0.5 * sum_squared_normalized_residuals(self.velocity - model, NOISE)
 
 
 def effective_sample_size(chain):
@@ -158,7 +163,7 @@ def run_dynesty(likelihood, seed=5, *, nlive=500, maxcall=None):
     samples = results.samples_equal()
     # Kish effective size of the importance weights
     weights = np.exp(results.logwt - results.logz[-1])
-    ess = float(np.sum(weights) ** 2 / np.sum(weights ** 2))
+    ess = float(effective_weight_sample_size(weights))
     return samples, elapsed, ess, (results.logz[-1], results.logzerr[-1])
 
 
@@ -217,21 +222,21 @@ def main():
     parser.add_argument("--numbswepplan", type=int, default=200000, help="PCAT sweeps, variable planet count.")
     parser.add_argument("--nliveplan", type=int, default=1000, help="dynesty live points, variable planet count.")
     parser.add_argument("--part", choices=("fixed", "variable", "both"), default="both")
-    parser.add_argument("--time-tag", default=datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"))
+    parser.add_argument("--time-tag", default=utc_second_timestamp())
     parser.add_argument("--nlive", type=int, default=500, help="dynesty live points, fixed dimension.")
     parser.add_argument("--maxcall", type=int, help="Optional likelihood-call cap per dynesty run; capped runs are integration checks.")
     add_plot_arguments(parser)
     parser.add_argument("--typeplotback", choices=("white", "dark"), default="white")
     arguments = parser.parse_args()
-    if datetime.strptime(arguments.time_tag, "%Y%m%d_%H%M%S").strftime("%Y%m%d_%H%M%S") != arguments.time_tag:
-        raise ValueError("time-tag must use YYYYMMDD_HHMMSS")
+    validate_roundtrip_second_timestamp(arguments.time_tag, error_message="time-tag must use YYYYMMDD_HHMMSS")
     if min(arguments.numbswep, arguments.numbstep, arguments.numbswepplan) < 40:
         raise ValueError("At least 40 MCMC steps are required")
     if min(arguments.nlive, arguments.nliveplan) < 20 or (arguments.maxcall is not None and arguments.maxcall < 1):
         raise ValueError("At least 20 live points and a positive call budget are required")
     DISPLAY_TAG = arguments.time_tag
     RUN_NAME = f"{EXAMPLE_PATH.name}_{DISPLAY_TAG}"
-    if list((EXAMPLE_PATH / "visuals").glob(f"sampler_comparison_*_{DISPLAY_TAG}.*")):
+    if (list((EXAMPLE_PATH / "visuals").glob(f"sampler_comparison_*_{DISPLAY_TAG}.*"))
+            or list((EXAMPLE_PATH / "data").glob(f"sampler_comparison_*_{DISPLAY_TAG}.json"))):
         raise FileExistsError("Refusing to overwrite an earlier comparison output set")
     configure_example_style(arguments.typeplotback)
     if arguments.part in ("fixed", "both"):
@@ -249,12 +254,10 @@ JITTER_PLAN = 1.0  # [m s^-1], extra white noise the samplers must marginalize
 
 def simulate_planets(seed=11):
     """Return simulated epochs [d], velocities [m s^-1], uncertainties [m s^-1], and the reference time [d]."""
-    from tdpy.exoplanet import keplerian_radial_velocity
-
     rng = np.random.default_rng(seed)
     time_obs = np.sort(rng.uniform(0.0, 800.0, 60)) + 8000.0  # [d]
     timerefr = 0.5 * (time_obs[0] + time_obs[-1])
-    velocity = np.sum(keplerian_radial_velocity(time_obs[:, None], *PLANETS.T[[0, 1, 2, 3, 4]], timerefr), 1)
+    velocity = retr_rvelplan(time_obs, PLANETS, timerefr)
     velocity += 4.0 + rng.normal(0.0, np.hypot(NOISE_PLAN, JITTER_PLAN), time_obs.size)
     return time_obs, velocity, np.full(time_obs.size, NOISE_PLAN), timerefr
 
@@ -279,13 +282,12 @@ class PlanetLikelihood:
 
     def __call__(self, values):
         from pcat.radial_velocity import retr_llik_rvelmarg
-        from tdpy.exoplanet import keplerian_radial_velocity
 
         self.count += 1
         model = np.zeros(self.time_obs.size)
         if self.numbplan > 0:
             planets = values.reshape(self.numbplan, 5)
-            model = np.sum(keplerian_radial_velocity(self.time_obs[:, None], *planets.T, self.timerefr), 1)
+            model = retr_rvelplan(self.time_obs, planets, self.timerefr)
         return retr_llik_rvelmarg(self.velocity - model, self.stdv, self.matrdesi, self.listjitt)
 
 
@@ -324,7 +326,7 @@ def run_pcat_planets(time_obs, velocity, stdv, numbswep):
     posterior = readfile(str(pathrun / "data" / "outp" / strgcnfg / "gdatfinlpost"))
     numbelem = np.asarray(posterior.listpostnumbelem).astype(int).ravel()
     listperi = [np.asarray(sample[0]["elin"]) for sample, n in zip(posterior.listpostdictelem, numbelem) if n == 2]
-    return {"prob": np.bincount(numbelem, minlength=MAXM_NUMB_PLAN + 1) / numbelem.size, "elapsed": elapsed,
+    return {"prob": catalog_count_probabilities(numbelem, minlength=MAXM_NUMB_PLAN + 1), "elapsed": elapsed,
             "calls": PCAT_PLANET_CALLS[0], "peri": np.sort(np.asarray(listperi).reshape(-1, 2), 1)}
 
 
@@ -350,11 +352,11 @@ def run_dynesty_planets(time_obs, velocity, stdv, timerefr, nlive, seed=5, *, ma
         output["logzerr"].append(logzerr)
     logz = np.array(output["logz"])
     # uniform prior on the count, so its posterior is proportional to the evidence
-    output["prob"] = np.exp(logz - np.logaddexp.reduce(logz))
+    output["prob"] = np.exp(normalize_log_weights(logz, use_logaddexp=True))
     # propagate evidence uncertainties by resampling the log-evidences
     rng = np.random.default_rng(seed)
     draws = rng.normal(logz, output["logzerr"], (2000, logz.size))
-    draws = np.exp(draws - np.logaddexp.reduce(draws, axis=1)[:, None])
+    draws = np.exp(normalize_log_weights(draws, axis=1, use_logaddexp=True))
     output["proberr"] = np.std(draws, 0)
     return output
 
@@ -492,12 +494,12 @@ def write_comparison_metrics(part, results, arguments):
         return value
 
     record = {"part": part, "time_tag": DISPLAY_TAG, "settings": vars(arguments),
-              "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+              "source_sha256": file_sha256(Path(__file__)),
               "assumptions": "Seeded simulated radial velocities; bounded short runs demonstrate integration rather than sampler superiority.",
               "cost_scope": "PCAT includes native setup and persistence; other timers cover sampler execution. MCMC and Kish ESS are different estimators.",
               "nested_sampling_call_cap_used": arguments.maxcall is not None,
               "results": portable(results)}
-    path = EXAMPLE_PATH / "visuals" / f"sampler_comparison_{part}_{DISPLAY_TAG}.json"
+    path = EXAMPLE_PATH / "data" / f"sampler_comparison_{part}_{DISPLAY_TAG}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {path}...")
     with path.open("x", encoding="utf-8") as stream:

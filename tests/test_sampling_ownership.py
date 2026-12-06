@@ -64,13 +64,14 @@ def test_fixed_sampling_records_every_proposal_candidate(tmp_path):
     )
 
     visual_root = tmp_path / "pcat_runs" / "candidate_animation" / "visuals" / "post"
-    frames = sorted((visual_root / "fram").glob("proposal_candidates_swep*.png"))
-    animation_path = visual_root / "anim" / "proposal_candidates.gif"
-    assert len(frames) == 4
+    animation_path = visual_root / "anim" / "pcat_proposal_candidates.gif"
     assert animation_path.is_file()
-    assert len({Image.open(path).size for path in frames}) == 1
     with Image.open(animation_path) as animation:
         assert animation.n_frames == 4
+        size = animation.size
+        for index in range(animation.n_frames):
+            animation.seek(index)
+            assert animation.size == size
 
 
 def test_legacy_tdpy_sampler_copies_are_removed():

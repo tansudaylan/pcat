@@ -50,13 +50,19 @@ The current README collage uses a saved 40-source worker-0 sequence with 24
 frames, 10,000 sweeps, and 1,000 retained catalogs. The projected counts span
 77 to 1,583 per pixel. The frame manifest records hashes for the paired initial
 and worker state files and explicitly identifies the absent merged final state.
-This replay preserves the simulation and does not establish convergence.
+That historical run recorded a slope of $-1.8$ but actually drew source fluxes
+from a log-uniform distribution. The replay preserves those original draws and
+does not establish convergence. New runs use the configured $-1.8$ slope.
 
 The notebook runs PCAT, loads that run's finalized posterior and injected
 catalog, then creates figure-style comparisons from the actual samples. Its
 three figures follow the data/model/residual, source-flux distribution, and
 source-count summaries in Figures 5, 7, and 11 of Daylan et al. (2017). They use synthetic
 data and do not reproduce the published numerical results.
+New notebook figures are saved directly under `visuals/` with their run name in
+each filename so that they do not overwrite the historical images below.
+The retained figures below predate the slope fix and should not be used as
+evidence that a $-1.8$ population was injected.
 
 ![Mock counts, a posterior catalog draw, and residual](visuals/fermi_mock_figure5_style.png)
 

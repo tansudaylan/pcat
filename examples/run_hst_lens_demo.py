@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from tdpy.numerics import logpdf_gaus
+from tdpy.serialization import file_sha256
+from tdpy.statistics import finite_pair_mask, finite_positive_mask
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.wcs import WCS
@@ -26,7 +28,7 @@ from pcat.main import sample
 DATA_PATH = PROPOSAL_ROOT / "data/hst_sdssj0946+1006/ia1l83pnq_flt.fits"
 OUTPUT_ROOT = PROPOSAL_ROOT / "data/pcat_runs"
 RUN_NAME = "hst_sdssj0946_f160w_outer_ring_nohost_20261114"
-FIGURE_PATH = PROPOSAL_ROOT / "figures/hst_sdssj0946_f160w_pcat.png"
+FIGURE_PATH = PROPOSAL_ROOT / "figures/pcat_hst_sdssj0946_f160w_pcat.png"
 SUMMARY_PATH = PROPOSAL_ROOT / "data/hst_sdssj0946+1006/pcat_run_summary.json"
 NUMBER_SIDE = 32
 MODEL_PIXEL_SCALE = 0.13  # [arcsec pixel^-1], native PCAT WFC3/IR scale
@@ -36,11 +38,7 @@ NUMBER_SAMPLES = 400
 
 
 def sha256_file(file_path: Path) -> str:
-    digest = hashlib.sha256()
-    with file_path.open("rb") as file_object:
-        for block in iter(lambda: file_object.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return file_sha256(file_path, narrator=print)
 
 
 def prepare_cutout() -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
@@ -94,11 +92,12 @@ def hst_gaussian_log_likelihood(gdat, strgmodl: str, model_counts: np.ndarray) -
     observed = np.asarray(gdat.cntpdata, dtype=float)
     model = np.asarray(model_counts, dtype=float)
     variance = np.asarray(gdat.hst_variance, dtype=float)
-    valid = np.isfinite(observed) & np.isfinite(model) & np.isfinite(variance) & (variance > 0.0)
+    valid = finite_pair_mask(observed, model) & finite_positive_mask(variance)
     if not np.any(valid):
         raise ValueError("The HST cutout contains no valid likelihood pixels")
-    residual = observed[valid] - model[valid]
-    log_likelihood = -0.5 * np.sum(residual**2 / variance[valid] + np.log(2.0 * np.pi * variance[valid]))
+    log_likelihood = np.sum(
+        logpdf_gaus(observed[valid], model[valid], np.sqrt(variance[valid]))
+    )
     return np.asarray([log_likelihood])
 
 

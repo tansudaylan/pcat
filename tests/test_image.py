@@ -69,6 +69,38 @@ def test_make_gaussian_scene_preserves_requested_source_flux():
     np.testing.assert_allclose(scene.sum(), 1650.0)
 
 
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('sigma', [0.35, 0.0001])
+def test_gaussian_scene_reuses_reference_normalization(dtype, sigma, monkeypatch):
+    import warnings
+    from unittest.mock import Mock
+    import pcat.image as image
+    from tdpy.statistics import normalize_by_sum
+
+    sources = np.array([[1.5, 1.5, 7.], [3., 1., 0.], [0., 0., 2.]], dtype=dtype)
+    original = sources.copy()
+    monkeypatch.setattr(image, 'normalize_by_sum', lambda values, *, reference: values / reference.sum())
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter('always')
+        expected = image.make_gaussian_scene((3, 5), sources, sigma)
+    shared = Mock(wraps=normalize_by_sum)
+    monkeypatch.setattr(image, 'normalize_by_sum', shared)
+    with warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter('always')
+        actual = image.make_gaussian_scene((3, 5), sources, sigma)
+
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(sources, original)
+    assert actual.dtype == expected.dtype
+    assert [(item.category, str(item.message)) for item in actual_warnings] == [
+        (item.category, str(item.message)) for item in expected_warnings]
+    assert shared.call_count == len(sources)
+    for call, source in zip(shared.call_args_list, sources):
+        reference = call.kwargs['reference']
+        np.testing.assert_array_equal(call.args[0], float(source[2]) * reference)
+        assert reference.shape == (3, 5)
+
+
 def test_make_gaussian_scene_rejects_invalid_sources():
     with pytest.raises(ValueError, match="source_parameters"):
         make_gaussian_scene((21, 21), (), intrinsic_sigma_pixels=1.0)

@@ -9,9 +9,14 @@ import chalcedon
 import numpy as np
 from scipy.ndimage import convolve, gaussian_filter
 from scipy.special import expit
+from tdpy.dynamics import circular_position
+from tdpy.gaussian import elliptical_gaussian_peak
+from tdpy.numerics import gaussian_from_squared_distance, has_masked_or_complex_values
+from tdpy.statistics import finite_pair_mask, sum_of_products, sum_squared_residuals_over_variance
 
 from .diagnostics import binomial_wilson_interval
 from .likelihood import poisson_log_likelihood
+from .psf import _gaussian_sigma_approx
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,11 @@ def coordinate_grid(config: RomanLensConfig, subpixel_sampling: int = 1) -> tupl
     number = config.number_side * subpixel_sampling
     coordinate = (np.arange(number) - (number - 1) / 2) * config.pixel_scale / subpixel_sampling
     return np.meshgrid(coordinate, coordinate, indexing="xy")
+
+
+def _psf_sigma_pixels(fwhm, pixel_scale):
+    """Convert angular FWHM to pixel sigma using the existing 2.355 approximation."""
+    return _gaussian_sigma_approx(fwhm, pixel_scale)
 
 
 def _deflect(
@@ -91,18 +101,18 @@ def render_lens(
     sine = np.sin(source_angle)
     major = cosine * beta_x + sine * beta_y  # [arcsec]
     minor = -sine * beta_x + cosine * beta_y  # [arcsec]
-    profile = np.exp(-0.5 * ((major / source_size) ** 2 + (minor / (axis_ratio * source_size)) ** 2))
+    profile = elliptical_gaussian_peak(major, minor, source_size, axis_ratio * source_size)
     side = config.number_side
     profile = profile.reshape(side, sampling, side, sampling).mean(axis=(1, 3))
     profile *= config.source_counts / profile.sum()
-    psf_sigma = config.psf_fwhm / (2.355 * config.pixel_scale)  # [pixel]
+    psf_sigma = _psf_sigma_pixels(config.psf_fwhm, config.pixel_scale)  # [pixel]
     if config.psf_fwhm_minor is None:
         return gaussian_filter(profile, psf_sigma, mode="constant")
 
     minor_fwhm = config.psf_fwhm_minor
     if minor_fwhm <= 0.0 or config.psf_fwhm <= 0.0:
         raise ValueError("Elliptical PSF FWHM values must be positive.")
-    sigma_minor = minor_fwhm / (2.355 * config.pixel_scale)  # [pixel]
+    sigma_minor = _psf_sigma_pixels(minor_fwhm, config.pixel_scale)  # [pixel]
     radius = max(1, int(np.ceil(4.0 * max(psf_sigma, sigma_minor))))  # [pixel]
     coordinate = np.arange(-radius, radius + 1)
     x_grid, y_grid = np.meshgrid(coordinate, coordinate, indexing="xy")
@@ -110,9 +120,7 @@ def render_lens(
     sine = np.sin(config.psf_angle)
     major_coordinate = x_grid * cosine + y_grid * sine  # [pixel]
     minor_coordinate = -x_grid * sine + y_grid * cosine  # [pixel]
-    kernel = np.exp(
-        -0.5 * ((major_coordinate / psf_sigma) ** 2 + (minor_coordinate / sigma_minor) ** 2)
-    )
+    kernel = elliptical_gaussian_peak(major_coordinate, minor_coordinate, psf_sigma, sigma_minor)
     kernel /= kernel.sum()
     return convolve(profile, kernel, mode="constant", cval=0.0)
 
@@ -130,6 +138,62 @@ def render_lens_counts(
     ) + config.background
 
 
+def render_source_plane_catalog(
+    config: RomanLensConfig, einstein_radius: float, source_components, source_sigma: float,
+    *, subhalo_components=None,
+) -> np.ndarray:
+    """Render Gaussian source components through an SIS lens and optional subhalos.
+
+    Each row contains source-plane x and y [arcsec] and unlensed integrated
+    flux [electron]. Subhalo rows contain lens-plane x, y and Einstein radius
+    [arcsec] for cored point masses with 0.03 arcsec cores. The output excludes
+    background and uses a circular PSF.
+    """
+    if any(has_masked_or_complex_values(value)
+           for value in (source_components, subhalo_components, einstein_radius, source_sigma)):
+        raise ValueError('Source catalog and lens parameters must be unmasked and real')
+    components = np.asarray(source_components, dtype=float)
+    if (components.ndim != 2 or components.shape[1] != 3 or not np.isfinite(components).all()
+            or np.any(components[:, 2] < 0)):
+        raise ValueError('Source catalog must contain finite x, y, and nonnegative flux rows')
+    subhalos = (np.empty((0, 3)) if subhalo_components is None
+                else np.asarray(subhalo_components, dtype=float))
+    if (subhalos.ndim != 2 or subhalos.shape[1] != 3 or not np.isfinite(subhalos).all()
+            or np.any(subhalos[:, 2] < 0)):
+        raise ValueError('Subhalo catalog must contain finite x, y, and nonnegative Einstein radius rows')
+    if (not np.isfinite(einstein_radius) or einstein_radius < 0
+            or not np.isfinite(source_sigma) or source_sigma <= 0
+            or not np.isfinite(config.pixel_scale) or config.pixel_scale <= 0
+            or not np.isfinite(config.psf_fwhm) or config.psf_fwhm < 0
+            or config.psf_fwhm_minor is not None):
+        raise ValueError('Require a nonnegative lens radius, positive source and pixel scales, and circular PSF')
+    sampling = config.subpixel_sampling
+    if (not isinstance(sampling, int) or isinstance(sampling, bool) or sampling < 1
+            or not isinstance(config.number_side, int) or isinstance(config.number_side, bool)
+            or config.number_side < 1
+            or (einstein_radius > 0 and config.number_side % 2 == 1 and sampling % 2 == 1)):
+        raise ValueError('Subpixel grid must avoid the singular lens center')
+    if not len(components):
+        return np.zeros((config.number_side, config.number_side))
+    grid_x, grid_y = coordinate_grid(config, sampling)
+    image_x, image_y = grid_x, grid_y
+    if einstein_radius > 0:
+        alpha_x, alpha_y = _deflect(image_x, image_y, einstein_radius, None)
+        image_x, image_y = image_x - alpha_x, image_y - alpha_y
+    if len(subhalos):
+        for subhalo_x, subhalo_y, subhalo_radius in subhalos:
+            deflection = chalcedon.retr_deflplum(grid_x, grid_y, subhalo_x, subhalo_y, subhalo_radius, 0.03)
+            image_x = image_x - deflection[..., 0]
+            image_y = image_y - deflection[..., 1]
+    brightness = np.zeros_like(image_x)
+    for source_x, source_y, flux in components:
+        distance_squared = (image_x - source_x)**2 + (image_y - source_y)**2
+        brightness += flux * gaussian_from_squared_distance(distance_squared, source_sigma) / (2 * np.pi * source_sigma**2)
+    side = config.number_side
+    pixels = brightness.reshape(side, sampling, side, sampling).mean(axis=(1, 3)) * config.pixel_scale**2
+    return gaussian_filter(pixels, _psf_sigma_pixels(config.psf_fwhm, config.pixel_scale), mode='constant')
+
+
 def poisson_lens_log_likelihood(state: object, model_name: str, parameters: np.ndarray) -> float:
     """Evaluate a Poisson lens-image likelihood up to data-only terms."""
     model_counts = render_lens_counts(
@@ -144,7 +208,12 @@ def poisson_lens_log_likelihood(state: object, model_name: str, parameters: np.n
 
 
 def gaussian_lens_log_likelihood(state: object, model_name: str, parameters: np.ndarray) -> float:
-    """Evaluate an independent-pixel Gaussian lens-image likelihood."""
+    """Evaluate a Gaussian likelihood on usable data pixels.
+
+    Masked data pixels are excluded. Masked or nonfinite model predictions on
+    usable pixels have zero likelihood. An image without usable pixels raises
+    ValueError.
+    """
     model_image = render_lens_counts(
         state.lens_config,
         parameters,
@@ -152,9 +221,14 @@ def gaussian_lens_log_likelihood(state: object, model_name: str, parameters: np.
         state.lens_source_axis_ratio,
         state.lens_source_angle,
     )
-    residual = state.lens_observed_image - model_image
+    observed = state.lens_observed_image
     variance = state.lens_variance
-    valid = np.isfinite(residual) & np.isfinite(variance) & (variance > 0.0)
+    valid = np.ma.filled(finite_pair_mask(observed, variance) & (variance > 0.0), False)
+    if not np.any(valid):
+        raise ValueError("Gaussian lens likelihood requires at least one usable pixel")
+    if np.ma.is_masked(model_image[valid]) or not np.isfinite(model_image[valid]).all():
+        return -np.inf
+    residual = observed - model_image
     return float(-0.5 * np.sum(residual[valid] ** 2 / variance[valid] + np.log(variance[valid])))
 
 
@@ -248,7 +322,7 @@ def run_lens_image_pipeline(
 def candidate_positions(einstein_radius: float, number_candidates: int) -> np.ndarray:
     """Place candidate perturbers around the macro Einstein ring."""
     angle = np.linspace(0.0, 2.0 * np.pi, number_candidates, endpoint=False)  # [rad]
-    return np.column_stack((einstein_radius * np.cos(angle), einstein_radius * np.sin(angle)))
+    return np.column_stack(circular_position(einstein_radius, angle))
 
 
 def infer_catalog_probability(
@@ -260,8 +334,8 @@ def infer_catalog_probability(
     """Approximate the posterior for a zero- versus one-perturber catalog."""
     residual = data - macro_image
     weighted_templates = templates / variance
-    information = np.sum(templates * weighted_templates, axis=(1, 2))
-    projection = np.sum(residual * weighted_templates, axis=(1, 2))
+    information = sum_of_products(templates, weighted_templates, axis=(1, 2))
+    projection = sum_of_products(residual, weighted_templates, axis=(1, 2))
     # A null template contributes no evidence and should not contaminate the catalog odds.
     amplitudes = np.zeros_like(projection)
     np.divide(projection, information, out=amplitudes, where=information > 0.0)
@@ -312,7 +386,7 @@ def simulate_population(
         macro_image = macro_signal + config.background  # [electron pixel^-1]
         variance = expectation + config.read_noise**2  # [electron^2 pixel^-2]
         injected_signal_to_noise = float(
-            np.sqrt(np.sum((true_signal - macro_signal) ** 2 / variance))
+            np.sqrt(sum_squared_residuals_over_variance(true_signal - macro_signal, variance))
         )
         templates = np.stack(
             [

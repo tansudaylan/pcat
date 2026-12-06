@@ -22,7 +22,7 @@ Maintained workflows include:
   families.
 * **Unbinned Gaussian-mixture likelihood.** The
   ``unbinned_gaussian_mixture`` example uses
-  :func:`pcat.fixed.sample_fixed_chains` with a callback that scores individual
+  :func:`pcat.fixed.sample_fixed_chains <pcat.sampling.sample_fixed_chains>` with a callback that scores individual
   event coordinates directly, without spatial bins. It fits two fixed Gaussian
   components. The native ``typeexpr="gmix"`` workflow is the distinct binned
   Poisson count-map model.
@@ -31,10 +31,17 @@ Maintained workflows include:
   flare profiles, Keplerian radial-velocity models, and a fixed-dimensional
   transit-timing likelihood.
 * **Transdimensional catalog postprocessing.** Every transdimensional model
-  produces catalog samples. By default, postprocessing creates a condensed
-  catalog by associating recurrent supported spatial elements across those
-  samples. External-catalog matching also uses the condensed product. Set
-  ``boolcondcatl=False`` to skip condensation.
+  produces catalog samples. The main pipeline attempts to condense supported
+  spatial elements across those samples by default. For other coordinates,
+  pass ``condcatl_coordinate_names=("elin",)`` and a positive
+  ``condcatl_distance_maximum`` in the coordinate's units to ``sample``.
+  The feature names must provide one value per element in each population being
+  condensed. PCAT checks non-default coordinates against populated initial
+  catalogs before sampling. Populations initially empty cannot be checked then.
+  Retained catalogs with zero elements produce an empty condensed catalog.
+  The pipeline skips condensation when posterior samples are unavailable or
+  when construction encounters a compatibility error. External-catalog matching
+  can use the condensed product. Set ``boolcondcatl=False`` to skip condensation.
 
 Inference and proposal engine
 -----------------------------
@@ -98,8 +105,10 @@ Point sources, extended emission, foreground light, and gravitational lenses
 are alternative model components within the same image-data likelihood. The
 catalog may contain one or several supported element populations. The
 likelihood family remains unchanged. With the default ``boolcondcatl=True``, final
-processing creates a condensed catalog from the sampled catalogs before any
-optional association with a reference catalog.
+processing attempts to create a condensed catalog from supported sampled
+elements before optional association with a reference catalog. Missing posterior
+samples or a compatibility error can leave the condensed product unavailable.
+Retained catalogs with zero elements instead produce an empty condensed catalog.
 
 Point-source and extended emission
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -220,6 +229,8 @@ one-dimensional feature named ``center`` within 0.1 of its input units. The
 tolerance must be finite and positive. Distinct populations stay separate, and
 summaries retain each feature's median, 16th and 84th percentiles, and the
 fraction of posterior draws containing the associated element.
+Candidate groups must appear in at least 5% of draws; multiple nearby elements
+in one draw count once toward that threshold.
 
 Nonspatial matching is opt-in. The caller supplies coordinates, units, and a
 finite positive tolerance suited to the feature. Periodic coordinates use

@@ -3,9 +3,25 @@
 from pathlib import Path
 
 import numpy as np
-from scipy.special import expit, logsumexp, ndtr
-from scipy.stats import truncnorm
+from scipy.special import expit, ndtr
 from tdpy.verbosity import print
+
+from .proposals import draw_truncated_unit_normal, normalize_log_weights
+
+
+def normalized_log_weights(log_weights):
+    """Normalize log weights over all entries using the existing log-sum-exp arithmetic."""
+    return np.exp(normalize_log_weights(log_weights))
+
+
+def numpy_silu_network(features, mean, scale, layers):
+    """Evaluate normalized features through affine layers with SiLU hidden activations."""
+    output = (features - mean) / scale
+    for index, (weight, bias) in enumerate(layers):
+        output = weight @ output + bias
+        if index < len(layers) - 1:
+            output = output * expit(output)
+    return output
 
 
 def _require_torch():
@@ -268,17 +284,15 @@ class NeuralElementProposal:
         with torch.no_grad():
             output = self.network(self._condition_tensor(conditions))[0].numpy()
         split = self.number_components
-        weights = np.exp(output[:split] - logsumexp(output[:split]))
+        weights = normalized_log_weights(output[:split])
         means = expit(output[split:split + split * self.element_dimension])
         means = means.reshape(self.number_components, self.element_dimension)
         scales_raw = output[split + split * self.element_dimension:]
         scales = self.minimum_scale + (0.5 - self.minimum_scale) * expit(scales_raw)
         scales = scales.reshape(self.number_components, self.element_dimension)
         component = np.random.choice(self.number_components, p=weights)
-        lower = -means[component] / scales[component]
-        upper = (1. - means[component]) / scales[component]
         return np.asarray(
-            truncnorm.rvs(lower, upper, loc=means[component], scale=scales[component]),
+            draw_truncated_unit_normal(means[component], scales[component]),
             dtype=float,
         )
 
@@ -363,4 +377,4 @@ class NeuralElementProposal:
         )
 
 
-__all__ = ["NeuralElementProposal"]
+__all__ = ["NeuralElementProposal", "normalized_log_weights", "numpy_silu_network"]

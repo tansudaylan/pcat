@@ -11,6 +11,7 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import tdpy
+from tdpy.statistics import finite_pair_mask, scalar_percentiles
 from tdpy.util import (
     _is_integer_like_array,
     cdfn_atan,
@@ -47,10 +48,7 @@ def _plot_population_diag(k, axis, listpara, truepara, listparadraw, boolplotqua
     
     if boolplotquan:
         quan = np.empty(4)
-        quan[0] = np.nanpercentile(listpara[0][:, k], 2.5)
-        quan[1] = np.nanpercentile(listpara[0][:, k], 16.)
-        quan[2] = np.nanpercentile(listpara[0][:, k], 84.)
-        quan[3] = np.nanpercentile(listpara[0][:, k], 97.5)
+        quan[:] = scalar_percentiles(listpara[0][:, k], (2.5, 16., 84., 97.5), ignore_nan=True)
         axis.axvline(quan[0], color='r', ls='--', lw=2)
         axis.axvline(quan[1], color='r', ls='-.', lw=2)
         axis.axvline(quan[2], color='r', ls='-.', lw=2)
@@ -113,7 +111,7 @@ def _plot_population_pair(k, l, axis, limt, listmantlabl, listpara, truepara, li
             if listlablsamp is not None and indxpopl.size == 1:
                 
                 # remove infinite samples
-                indx = np.where(np.isfinite(listpara[u][:, l]) & np.isfinite(listpara[u][:, k]))[0]
+                indx = np.where(finite_pair_mask(listpara[u][:, l], listpara[u][:, k]))[0]
                 listparapair = listpara[u][indx, :]
                 listlablsamppair = listlablsamp[u][indx]
                 listparapair = listparapair[:, np.array([l, k])]
@@ -400,6 +398,7 @@ def _plot_population_histodim(listmantlabl, listpara, k, listlablparatotl, indxp
         plt.show()
 
 
+@tdpy.themed_plot
 @tdpy.plot_style()
 def plot_population_grid(
               # a list with length equal to the number of parameters, 
@@ -562,7 +561,7 @@ def plot_population_grid(
     if typeplotback is not None:
         tdpy.configure_plot_style(typeplotback)
     if tdpy.plot_background_colors()[0] == 'black':
-        strgextn = (strgextn + '_dark') if strgextn else 'dark'
+        strgextn = (strgextn + '_darktheme') if strgextn else 'darktheme'
 
     if typeverb > 1:
         print('pcat.plot_population_grid() initialized...')

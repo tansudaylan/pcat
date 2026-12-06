@@ -35,7 +35,136 @@ def _fit_proposal():
 
 
 def test_neural_proposal_import_does_not_require_torch():
+    import pcat.neural_proposals as neural_proposals
+
     assert NeuralElementProposal.__name__ == "NeuralElementProposal"
+    assert 'numpy_silu_network' in neural_proposals.__all__
+
+
+@pytest.mark.parametrize(('arguments', 'expected_id', 'smoke'), [
+    ([], 'point_sources_20261101_013000', False),
+    (['--run-id', 'explicit'], 'explicit', False),
+    (['--smoke'], 'point_sources_20261101_013000', True),
+])
+def test_point_source_cli_reuses_chicago_timestamp(arguments, expected_id, smoke, monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+    from zoneinfo import ZoneInfo
+    import sys
+    import tdpy.paths as paths
+    from examples.neural_proposal_efficiency import point_source_detection as example
+
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 11, 1, 1, 30, 0, tzinfo=ZoneInfo('America/Chicago'), fold=1)
+    monkeypatch.setattr(paths, 'datetime', clock)
+    assert example.local_second_timestamp is paths.local_second_timestamp
+    timestamp = Mock(wraps=paths.local_second_timestamp)
+    monkeypatch.setattr(example, 'local_second_timestamp', timestamp)
+    run = Mock()
+    monkeypatch.setattr(example, 'run', run)
+    monkeypatch.setattr(sys, 'argv', ['point_source_detection.py', *arguments])
+    example.main()
+    selected = run.call_args.args[0]
+    assert selected.run_id == expected_id
+    assert selected.smoke is smoke
+    assert (selected.training_samples, selected.epochs, selected.steps) == ((48, 2, 80) if smoke else (3000, 40, 20000))
+    timestamp.assert_called_once_with(zone=ZoneInfo('America/Chicago'))
+    clock.now.assert_called_once_with(ZoneInfo('America/Chicago'))
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize('axis', [None, 0, 1, -1])
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_log_weight_normalization_preserves_axis_and_arithmetic(axis, dtype):
+    from scipy.special import logsumexp
+    from pcat.proposals import normalize_log_weights
+    from tdpy.statistics import normalize_log_weights as shared_normalize_log_weights
+
+    assert normalize_log_weights is shared_normalize_log_weights
+    values = np.array([[0., -1000., 4.], [2., 3., -2.]], dtype=dtype)
+    original = values.copy()
+    expected = values - logsumexp(values, axis=axis, keepdims=axis is not None)
+    actual = normalize_log_weights(values, axis=axis)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(values, original)
+    assert actual.dtype == values.dtype
+
+
+@pytest.mark.parametrize('values', [
+    np.array([0., 1., -2.]), np.array([-1000., 1000.]), np.array([], dtype=float),
+    np.array([[0., -1.], [2., 3.]], dtype=np.float32), np.array([0., np.nan]),
+    np.array([-np.inf, -np.inf]), np.array([np.inf, 0.]),
+])
+def test_normalized_log_weights_preserves_original_arithmetic(values):
+    from scipy.special import logsumexp
+    from pcat.neural_proposals import normalized_log_weights
+
+    original = values.copy()
+    with np.errstate(invalid='ignore'):
+        expected = np.exp(values - logsumexp(values))
+        actual = normalized_log_weights(values)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(values, original)
+    assert actual.dtype == expected.dtype
+
+
+@pytest.mark.parametrize('layer_count', [1, 2, 3])
+def test_numpy_silu_network_preserves_affine_and_activation_order(layer_count):
+    from scipy.special import expit
+    from pcat.neural_proposals import numpy_silu_network
+
+    random = np.random.default_rng(42)
+    features = np.array([0.3, -0.5])
+    mean = np.array([0.1, 0.2])
+    scale = np.array([0.5, 2.0])
+    sizes = [2] + [3] * (layer_count - 1) + [2]
+    layers = [(random.normal(size=(output_size, input_size)), random.normal(size=output_size))
+              for input_size, output_size in zip(sizes[:-1], sizes[1:])]
+    expected = (features - mean) / scale
+    for index, (weight, bias) in enumerate(layers):
+        expected = weight @ expected + bias
+        if index < len(layers) - 1:
+            expected = expected * expit(expected)
+    original = features.copy()
+
+    actual = numpy_silu_network(features, mean, scale, layers)
+
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(features, original)
+
+
+@pytest.mark.parametrize('dimension', [1, 3])
+def test_neural_truncated_draw_preserves_seeded_vector_and_random_stream(dimension):
+    torch = pytest.importorskip('torch')
+    from scipy.special import expit, logsumexp
+    from scipy.stats import truncnorm
+
+    with torch.random.fork_rng():
+        torch.manual_seed(7)
+        network = torch.nn.Linear(2, 2 * (1 + 2 * dimension))
+    proposal = NeuralElementProposal(network, np.zeros(2), np.ones(2), dimension, 2, (), 0.0, 0.01)
+    condition = np.array([0.2, -0.1])
+    with torch.no_grad():
+        output = proposal.network(proposal._condition_tensor(condition))[0].numpy()
+    weights = np.exp(output[:2] - logsumexp(output[:2]))
+    means = expit(output[2:2 + 2 * dimension]).reshape(2, dimension)
+    scales = (0.01 + 0.49 * expit(output[2 + 2 * dimension:])).reshape(2, dimension)
+    state = np.random.get_state()
+    try:
+        np.random.seed(123)
+        np.random.random()
+        component = np.random.choice(2, p=weights)
+        expected = truncnorm.rvs(-means[component] / scales[component],
+                                 (1.0 - means[component]) / scales[component],
+                                 loc=means[component], scale=scales[component])
+        expected_next = np.random.random()
+        np.random.seed(123)
+        actual = proposal.sample(condition)
+        np.testing.assert_array_equal(actual, expected)
+        assert actual.shape == np.shape(expected)
+        assert np.random.random() == expected_next
+    finally:
+        np.random.set_state(state)
 
 
 def test_neural_proposal_callbacks_are_worker_serializable():
@@ -186,9 +315,8 @@ def test_neural_checkpoint_narration_obeys_verbosity_without_changing_density(tm
     np.testing.assert_array_equal(restored.log_prob_batch(condition, elements), expected)
 
 
-def test_neural_proposal_callbacks_drive_pcat_catalog_moves(tmp_path):
+def test_neural_proposal_callbacks_drive_pcat_catalog_moves(tmp_path, synthetic_spectrum, synthetic_line_model):
     pytest.importorskip("torch")
-    from astropy.io import fits
     from pcat import sampling
 
     random = np.random.default_rng(6)
@@ -201,35 +329,10 @@ def test_neural_proposal_callbacks_drive_pcat_catalog_moves(tmp_path):
         batch_size=32,
         seed=4,
     )
-    edges = np.linspace(1.8e5, 1.82e5, 41)  # [m^-1]
-    width = np.diff(edges)  # [m^-1]
-    centers = 0.5 * (edges[1:] + edges[:-1])  # [m^-1]
-    counts = np.rint(1000. + 800. * np.exp(-0.5 * ((centers - 1.81e5) / 60.)**2))  # [count]
-    path_input = tmp_path / "neural_catalog" / "data" / "inpt"
-    path_input.mkdir(parents=True)
-    fits.writeto(path_input / "sbrt.fits", counts[:, None, None, None])
-    fits.writeto(path_input / "expo.fits", (1. / width)[:, None, None])
+    edges, _ = synthetic_spectrum("neural_catalog")
 
     result = sampling.sample(
-        typeexpr="fire",
-        typedata="inpt",
-        strgexprsbrt="sbrt.fits",
-        typeexpo="file",
-        strgexpo="expo.fits",
-        binsenerfull=edges,
-        spectype=["voig"],
-        spatdisttype=["line"],
-        typeelem=["lghtlinevoig"],
-        dictfitt={
-            "typeelem": ["lghtlinevoig"],
-            "spectype": ["voig"],
-            "sbrtbacknorm": [np.full((edges.size - 1, 1, 1), 1000.)],
-            "listnamediff": ["back0000"],
-        },
-        limtparaelem={"flux": (1e3, 1e6), "sigm": (20., 200.), "gamm": (1., 50.)},
-        maxmgangdata=1e-4,
-        anlytype="spec",
-        fittminmnumbelempop0=0,
+        **synthetic_line_model(edges),
         fittmaxmnumbelempop0=3,
         inittype="rand",
         typeseed=2,
@@ -312,10 +415,11 @@ def test_point_source_validation_plot_saves_repeated_images(tmp_path):
                 {"method": "neural", "total_variation_from_reference": 0.08 + 0.01 * repeat},
             ]})
     output = tmp_path / "validation.png"
+    saved_output = tmp_path / "pcat_validation.png"
 
     plot_results({"cases": cases}, arrays, output)
 
-    assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert saved_output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     for case in cases:
         case["runs"].append({"method": "catalog", "total_variation_from_reference": 0.02})
         case["runs"].append({"method": "catalog_prior", "total_variation_from_reference": 0.09})
@@ -323,12 +427,12 @@ def test_point_source_validation_plot_saves_repeated_images(tmp_path):
             run["combined_count_probability"] = [0.4, 0.4, 0.2]
             run["log_posterior_ess_per_second"] = 10.0 + index
     efficiency_output = tmp_path / "efficiency.png"
+    saved_efficiency_output = tmp_path / "pcat_efficiency.png"
     plot_efficiency({"cases": cases}, efficiency_output)
-    assert efficiency_output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert saved_efficiency_output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
-def test_state_conditioned_neural_callbacks_drive_pcat_birth_death(tmp_path):
+def test_state_conditioned_neural_callbacks_drive_pcat_birth_death(tmp_path, synthetic_spectrum, synthetic_line_model):
     pytest.importorskip("torch")
-    from astropy.io import fits
     from pcat import sampling
 
     random = np.random.default_rng(16)
@@ -343,35 +447,10 @@ def test_state_conditioned_neural_callbacks_drive_pcat_birth_death(tmp_path):
     )
     state_callbacks = proposal.state_callbacks(_state_condition_for_test)
 
-    edges = np.linspace(1.8e5, 1.82e5, 41)
-    width = np.diff(edges)
-    centers = 0.5 * (edges[1:] + edges[:-1])
-    counts = np.rint(1000. + 800. * np.exp(-0.5 * ((centers - 1.81e5) / 60.)**2))
-    path_input = tmp_path / "state_neural_catalog" / "data" / "inpt"
-    path_input.mkdir(parents=True)
-    fits.writeto(path_input / "sbrt.fits", counts[:, None, None, None])
-    fits.writeto(path_input / "expo.fits", (1. / width)[:, None, None])
+    edges, _ = synthetic_spectrum("state_neural_catalog")
 
     sampling.sample(
-        typeexpr="fire",
-        typedata="inpt",
-        strgexprsbrt="sbrt.fits",
-        typeexpo="file",
-        strgexpo="expo.fits",
-        binsenerfull=edges,
-        spectype=["voig"],
-        spatdisttype=["line"],
-        typeelem=["lghtlinevoig"],
-        dictfitt={
-            "typeelem": ["lghtlinevoig"],
-            "spectype": ["voig"],
-            "sbrtbacknorm": [np.full((edges.size - 1, 1, 1), 1000.)],
-            "listnamediff": ["back0000"],
-        },
-        limtparaelem={"flux": (1e3, 1e6), "sigm": (20., 200.), "gamm": (1., 50.)},
-        maxmgangdata=1e-4,
-        anlytype="spec",
-        fittminmnumbelempop0=0,
+        **synthetic_line_model(edges),
         fittmaxmnumbelempop0=3,
         inittype="rand",
         typeseed=8,

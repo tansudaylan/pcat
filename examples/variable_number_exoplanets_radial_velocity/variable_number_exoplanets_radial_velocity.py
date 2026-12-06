@@ -15,19 +15,28 @@ jitter numerically, so each catalog is scored by its marginal likelihood.
 from tdpy.verbosity import print
 
 import argparse
+import json
 from tdpy.cli import add_plot_arguments
 from pathlib import Path
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
+from tdpy.astro import days_per_julian_year
 from tdpy.exoplanet import keplerian_radial_velocity
+from tdpy.numerics import arithmetic_midpoint, find_nearest_index
+from tdpy.paths import utc_microsecond_timestamp
+from tdpy.serialization import file_sha256
+from tdpy.statistics import normalize_by_sum, percentile_triplet, weighted_mean
+from pcat.paths import prefix_visual_filename
+from pcat.radial_velocity import retr_rvelplan
 
 EXAMPLE_PATH = Path(__file__).resolve().parent
 RUN_NAME = EXAMPLE_PATH.name
 
 NUMB_EPOCH = 120
 BASELINE = 2200.  # [day]
+YEAR_DAYS = days_per_julian_year()  # [day]
 TIME_START = 7000.  # [BJD - 2450000 day]
 STDV_REPORTED = 1.5  # [m/s]
 JITTER = 2.0  # [m/s]
@@ -46,20 +55,14 @@ def simulate_data(rng):
     time = []
     while len(time) < NUMB_EPOCH:
         epoch = rng.uniform(0., BASELINE)
-        if np.mod(epoch, 365.25) < 240.:
+        if np.mod(epoch, YEAR_DAYS) < 240.:
             time.append(epoch)
     time = TIME_START + np.sort(np.array(time))
     indxinst = (time > TIME_START + 0.55 * BASELINE).astype(int)
-    timerefr = 0.5 * (time[0] + time[-1])
+    timerefr = arithmetic_midpoint(time[0], time[-1])
     rvel = retr_rvelplan(time, PLANETS, timerefr) + np.array(OFFSET_INSTRUMENTS)[indxinst]
     rvel += rng.normal(0., np.hypot(STDV_REPORTED, JITTER), time.size)
     return time, rvel, np.full(time.size, STDV_REPORTED), indxinst, timerefr
-
-
-def retr_rvelplan(time, planets, timerefr):
-    """Total Keplerian RV [m/s] of a planet table at the given times [day]."""
-    return np.sum(keplerian_radial_velocity(time[:, None], planets[:, 0], planets[:, 1], planets[:, 2],
-                                            planets[:, 3], planets[:, 4], timerefr), axis=1)
 
 
 def run_pcat(time, rvel, stdv, indxinst, numbswep):
@@ -91,8 +94,10 @@ def read_posterior():
 
 def retr_nuisances(time, resi, stdv, indxinst):
     """Weighted least-squares instrument offsets [m/s] of residuals, used only to display the data."""
-    weig = 1. / (stdv**2 + JITTER**2)
-    return np.array([np.sum(weig[indxinst == k] * resi[indxinst == k]) / np.sum(weig[indxinst == k])
+    from pcat.radial_velocity import inverse_variance_with_jitter
+
+    weig = inverse_variance_with_jitter(stdv, JITTER)
+    return np.array([weighted_mean(resi[indxinst == k], weig[indxinst == k], weight_first=True)
                      for k in range(2)])
 
 
@@ -109,7 +114,7 @@ def configure_style(typeplotback):
 
 
 def save(figure, name, typefileplot):
-    path = EXAMPLE_PATH / 'visuals' / f'{name}.{typefileplot}'
+    path = prefix_visual_filename(EXAMPLE_PATH / 'visuals' / f'{name}.{typefileplot}')
     path.parent.mkdir(parents=True, exist_ok=True)
     print(f'Writing to {path}...')
     figure.savefig(path, dpi=300, bbox_inches='tight')
@@ -141,18 +146,18 @@ def render_rv_posterior_frames(time, rvel, stdv, indxinst, timerefr, posterior):
                                  for name in ('elin', 'flux', 'ecce', 'argp', 'phas')]) for snapshot in snapshots]
     curves = [retr_rvelplan(model_time, catalog, timerefr) for catalog in catalogs]
     measured = rvel - np.asarray(OFFSET_INSTRUMENTS)[indxinst]  # [m/s]
-    # data-based limits; early burn-in catalogs may leave the axes
-    scale = 1.25 * np.max(np.abs(measured) + stdv)  # [m/s]
+    scale = 1.25 * max(np.max(np.abs(measured) + stdv), np.max(np.abs(curves)))  # [m/s]
     output_directory = EXAMPLE_PATH / 'visuals'
+    tag = utc_microsecond_timestamp()
+    paths = [prefix_visual_filename(output_directory / f"rv_posterior_{tag}_swep{snapshot['cntrswep']:09d}.png")
+             for snapshot in snapshots]
+    manifest = EXAMPLE_PATH / 'data' / f'pcat_rv_posterior_frames_{tag}.json'
+    if len(set(paths)) != len(paths) or any(path.exists() or path.is_symlink() for path in [*paths, manifest]):
+        raise FileExistsError('Refusing to overwrite RV animation frames or manifest')
     output_directory.mkdir(parents=True, exist_ok=True)
-    for old_frame in output_directory.glob('rv_posterior_swep*.png'):
-        print(f'Removing previous frame {old_frame}...')
-        old_frame.unlink()
-    paths = []
     phase_labels = animation_phase_labels(snapshots)
     count_width = len(str(max(len(catalog) for catalog in catalogs)))
-    for snapshot, catalog, curve, phase_label in zip(snapshots, catalogs, curves, phase_labels):
-        index = snapshot['cntrswep']
+    for snapshot, catalog, curve, phase_label, path in zip(snapshots, catalogs, curves, phase_labels, paths):
         figure, axis = plt.subplots(figsize=(6.0, 4.5), facecolor='white')
         axis.errorbar(time - TIME_START, measured, yerr=stdv, fmt='.', markersize=3,
                       color='#47565E', alpha=0.65, label='Simulated RV')
@@ -163,11 +168,19 @@ def render_rv_posterior_frames(time, rvel, stdv, indxinst, timerefr, posterior):
         axis.set_title(phase_label, loc="left", fontfamily="monospace")
         axis.grid(False)
         axis.legend(loc='upper right', facecolor='white', framealpha=1, prop={'family': 'monospace'})
-        path = output_directory / f'rv_posterior_swep{index:09d}.png'
         print(f'Writing to {path}...')
-        figure.savefig(path, dpi=200, bbox_inches='tight', facecolor='white')
-        plt.close(figure)
-        paths.append(path)
+        try:
+            with path.open('xb') as output:
+                figure.savefig(output, format='png', dpi=200, bbox_inches='tight', facecolor='white')
+        finally:
+            plt.close(figure)
+    record = {'native_frame_paths': [path.name for path in paths],
+              'native_frame_sha256': {path.name: file_sha256(path) for path in paths}}
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    print(f'Writing to {manifest}...')
+    with manifest.open('x', encoding='utf-8') as stream:
+        json.dump(record, stream, indent=2)
+        stream.write('\n')
     return paths
 
 
@@ -195,10 +208,10 @@ def plot_phase_folded(time, rvel, stdv, indxinst, timerefr, posterior, typefilep
         for plan in listplan:
             if plan.shape[0] == 0:
                 continue
-            indx = np.argmin(np.abs(np.log(plan[:, 0] / peri)))
+            indx = find_nearest_index(np.log(plan[:, 0] / peri), 0.0)
             if abs(np.log(plan[indx, 0] / peri)) < 0.05:
                 listcurv.append(retr_rvelplan(timerefr + phasfine * peri, np.array([[peri, *plan[indx, 1:]]]), timerefr))
-        quan = np.percentile(np.array(listcurv), [16., 50., 84.], axis=0)
+        quan = percentile_triplet(np.array(listcurv), axis=0)
         axes[p].fill_between(phasfine, quan[0], quan[2], color='C0', alpha=0.4, lw=0, label='PCAT 68% interval')
         axes[p].plot(phasfine, quan[1], color='C0', lw=1., label='PCAT median')
         for k, labl in enumerate(['Spectrograph A', 'Spectrograph B']):
@@ -236,7 +249,7 @@ def plot_count_posterior(posterior, typefileplot, colrfore):
     numbelem = np.asarray(posterior.listpostnumbelem).ravel().astype(int)
     values, counts = np.unique(numbelem, return_counts=True)
     figure, axis = plt.subplots(figsize=(3.4, 2.6))
-    axis.bar(values, counts / counts.sum(), color='C0', label='PCAT posterior')
+    axis.bar(values, normalize_by_sum(counts), color='C0', label='PCAT posterior')
     axis.axvline(PLANETS.shape[0], color='C3', ls='--', lw=1.2, label='Injected count')
     axis.set_xlabel('Number of planets')
     axis.set_ylabel('Posterior probability')

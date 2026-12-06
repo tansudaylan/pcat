@@ -10,8 +10,6 @@ The short run demonstrates output semantics rather than convergence.
 from tdpy.verbosity import print
 
 import argparse
-from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -19,6 +17,9 @@ import shutil
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from tdpy.paths import utc_roundtrip_second_timestamp
+from tdpy.serialization import file_sha256
+from tdpy.statistics import finite_pair_mask
 
 from pcat import sampling
 from pcat.demo import load_example_namespace
@@ -42,8 +43,7 @@ def summarize_jacobian_acceptance(worker):
     result = {}
     for move, name in ((3, "split"), (4, "merge")):
         selected = (
-            (proposal == move) & supported & np.isfinite(log_acceptance)
-            & np.isfinite(jacobian)
+            (proposal == move) & supported & finite_pair_mask(log_acceptance, jacobian)
         )
         if not np.any(selected):
             raise ValueError(f"the run needs a finite, prior-valid {name} proposal")
@@ -113,6 +113,9 @@ def plot_jacobian_acceptance(summary, output_path):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {output_path}...")
+    from pcat.paths import prefix_visual_filename
+
+    output_path = prefix_visual_filename(output_path)
     figure.savefig(output_path, dpi=300, bbox_inches="tight")
     plt.close(figure)
     return output_path
@@ -277,10 +280,12 @@ def _draw_parameterization_frame(summary, frame_index):
 
 def make_parameterization_jump_animation(output_path, number_jumps=40, amplitude=2.0, seed=814):
     """Animate identical cross-parameterization jumps with and without the Jacobian."""
+    from pcat.paths import prefix_visual_filename
+
     summary = simulate_parameterization_jumps(number_jumps, amplitude, seed)
     frames = [_draw_parameterization_frame(summary, frame) for frame in range(number_jumps + 1)]
     frames = _quantize_shared_palette(frames)
-    output_path = Path(output_path)
+    output_path = prefix_visual_filename(Path(output_path))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {output_path}...")
     frames[0].save(
@@ -316,12 +321,14 @@ def summarize_proposal_types(worker):
 def run_example(number_sweeps=120, *, time_tag=None):
     """Run the simulated Voigt problem and return animations and Jacobian plot."""
     from pcat.main import retr_pathrun
+    from pcat.paths import prefix_visual_filename
 
-    time_tag = time_tag or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if datetime.strptime(time_tag, "%Y%m%d_%H%M%S").strftime("%Y%m%d_%H%M%S") != time_tag:
-        raise ValueError("time_tag must use YYYYMMDD_HHMMSS")
+    time_tag = utc_roundtrip_second_timestamp(time_tag)
     if number_sweeps < 24:
         raise ValueError("At least 24 sweeps are required")
+    record_path = EXAMPLE_PATH / "data" / f"pcat_proposal_summary_{time_tag}.json"
+    if record_path.exists() or record_path.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite proposal summary {record_path}")
     run_name = f"{RUN_NAME}_{time_tag}"
     run_root = Path(retr_pathrun(EXAMPLE_PATH, run_name))
     if (run_root / "data" / "outp").exists() or (run_root / "visuals").exists():
@@ -384,12 +391,12 @@ def run_example(number_sweeps=120, *, time_tag=None):
     )
 
     animation_root = run_root / "visuals" / "post" / "anim"
-    posterior_path = animation_root / "proposal_sequence.gif"
-    proposal_path = animation_root / "proposal_candidates.gif"
+    posterior_path = animation_root / "pcat_proposal_sequence.gif"
+    proposal_path = animation_root / "pcat_proposal_candidates.gif"
     if not posterior_path.is_file() or not proposal_path.is_file():
         raise RuntimeError("PCAT did not produce both requested animations.")
-    final_posterior = EXAMPLE_PATH / "visuals" / f"proposal_sequence_{time_tag}.gif"
-    final_proposal = EXAMPLE_PATH / "visuals" / f"proposal_candidates_{time_tag}.gif"
+    final_posterior = prefix_visual_filename(EXAMPLE_PATH / "visuals" / f"proposal_sequence_{time_tag}.gif")
+    final_proposal = prefix_visual_filename(EXAMPLE_PATH / "visuals" / f"proposal_candidates_{time_tag}.gif")
     shutil.copy2(posterior_path, final_posterior)
     shutil.copy2(proposal_path, final_proposal)
     posterior_path, proposal_path = final_posterior, final_proposal
@@ -397,10 +404,9 @@ def run_example(number_sweeps=120, *, time_tag=None):
     record = {"run_name": run_name, "time_tag": time_tag, "sweeps": number_sweeps,
               "proposal_counts": proposal_counts, "accepted_proposals": int(accepted.sum()),
               "rejected_proposals": int((~accepted).sum()),
-              "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              "sampler_source_sha256": hashlib.sha256(Path(readfile.__code__.co_filename).read_bytes()).hexdigest(),
+              "source_sha256": file_sha256(Path(__file__)),
+              "sampler_source_sha256": file_sha256(Path(readfile.__code__.co_filename)),
               "assumptions": "Seeded simulated two-line spectrum; short run demonstrates trace semantics rather than convergence."}
-    record_path = EXAMPLE_PATH / "visuals" / f"proposal_summary_{time_tag}.json"
     print(f"Writing to {record_path}...")
     with record_path.open("x", encoding="utf-8") as stream:
         json.dump(record, stream, indent=2)

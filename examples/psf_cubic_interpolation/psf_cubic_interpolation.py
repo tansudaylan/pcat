@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import matplotlib.pyplot as plt
 import numpy as np
 from tdpy.cli import add_plot_arguments
+from tdpy.statistics import maximum_absolute_over_peak
 from tdpy.verbosity import print
 
 from pcat.demo import configure_example_style, save_example_figure
@@ -45,7 +46,7 @@ def run_benchmark(evaluations=600, repeats=3, typefileplot='png'):
             cubic_seconds = perf_counter() - started # [s]
             timings.append((direct_seconds, cubic_seconds))
         peak = float(profile(np.array([0.])).max())
-        errors = np.array([np.max(np.abs(first - second)) / peak for first, second in zip(direct, cubic)])
+        errors = np.array([maximum_absolute_over_peak(first - second, peak) for first, second in zip(direct, cubic)])
         direct_seconds, cubic_seconds = np.median(timings, axis=0) # [s]
         records.append({
             'energy_bins': energy_bins, 'setup_seconds': float(setup_seconds),

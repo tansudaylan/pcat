@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import numpy as np
+from tdpy.exoplanet import centered_time_phase
 from tdpy.numerics import gaussian_sigma_from_fwhm
+from tdpy.statistics import cumulative_sum_fraction
+
+from .likelihood import gaussian_log_likelihood
+from .proposals import bounded_cdf_index, draw_truncated_unit_normal, gaussian_peak_profile, truncated_unit_normal_density
 
 
 TransitTimePredictor = Callable[[np.ndarray, np.ndarray], np.ndarray]
@@ -23,7 +28,7 @@ def log_likelihood_transit_times(observed_times, predicted_times, timing_errors)
         raise ValueError("observed times must be finite and timing errors must be finite and positive")
     if not np.isfinite(predicted).all():
         return -np.inf
-    return float(-0.5 * np.sum(((observed - predicted) / errors) ** 2))
+    return float(gaussian_log_likelihood(observed, predicted, errors))
 
 
 def make_transit_time_likelihood(
@@ -87,13 +92,13 @@ def evaluate_rotating_spot_profile(
     period_days,
     reference_time_days=0.0,  # [day]
 ):
-    """Return periodic Gaussian dimmings, one negative component per spot."""
+    """Return periodic Gaussian dimmings with a shared or per-spot period."""
 
     time_days = np.asarray(time_days, dtype=float).reshape(-1, 1)
     depth_counts = np.atleast_1d(np.asarray(depth_counts, dtype=float))
     phase_epoch_days = np.atleast_1d(np.asarray(phase_epoch_days, dtype=float))
     fwhm_days = np.atleast_1d(np.asarray(fwhm_days, dtype=float))
-    period_days = float(period_days)
+    period_days = np.asarray(period_days, dtype=float)
     reference_time_days = float(reference_time_days)
     if (time_days.size == 0 or not np.isfinite(time_days).all()
             or depth_counts.size != phase_epoch_days.size or depth_counts.size != fwhm_days.size):
@@ -102,17 +107,18 @@ def evaluate_rotating_spot_profile(
             or not np.isfinite(phase_epoch_days).all() or not np.isfinite(fwhm_days).all()
             or np.any(fwhm_days <= 0.0)):
         raise ValueError("spot depths, epochs, and widths must be finite and positive")
-    if not np.isfinite(period_days) or period_days <= 0.0 or not np.isfinite(reference_time_days):
-        raise ValueError("period must be finite and positive and reference time finite")
+    if (period_days.ndim > 1 or (period_days.ndim == 1 and period_days.size != depth_counts.size)
+            or not np.isfinite(period_days).all() or np.any(period_days <= 0.0)
+            or not np.isfinite(reference_time_days)):
+        raise ValueError("period must be a finite positive scalar or one value per spot, and reference time finite")
     if np.any(fwhm_days >= period_days):
         raise ValueError("spot widths must be shorter than the rotation period")
 
-    phase_offset_days = np.remainder(
-        time_days - reference_time_days - phase_epoch_days[None, :] + 0.5 * period_days,
-        period_days,
-    ) - 0.5 * period_days
+    phase_offset_days = centered_time_phase(
+        time_days - reference_time_days, period_days, phase_epoch_days[None, :]
+    )
     sigma_days = gaussian_sigma_from_fwhm(fwhm_days)  # [day]
-    profile = np.exp(-0.5 * (phase_offset_days / sigma_days[None, :]) ** 2)
+    profile = gaussian_peak_profile(phase_offset_days, 0.0, sigma_days[None, :])
     return -depth_counts[None, :] * profile
 
 
@@ -144,7 +150,7 @@ def evaluate_flare_profile(
     if profile == "flargauss":
         fwhm = positive(fwhm, "fwhm")
         sigma = gaussian_sigma_from_fwhm(fwhm)
-        shape = np.exp(-0.5 * (offset / sigma) ** 2)
+        shape = gaussian_peak_profile(offset, 0.0, sigma)
     elif profile == "flarexpd":
         decay_time = positive(decay_time, "decay_time")
         shape = np.where(offset >= 0.0, np.exp(-offset / decay_time), 0.0)
@@ -200,7 +206,7 @@ def retr_dictpropelemtmpl(residual, variance, templates, flux_minimum, flux_maxi
     unit_flux = np.log(np.clip(amplitude, flux_minimum, flux_maximum) / flux_minimum) / log_range
     return dict(
         pdfnposipropelem=density,
-        cdfnposipropelem=np.cumsum(density) / np.sum(density),
+        cdfnposipropelem=cumulative_sum_fraction(density),
         numbposipropelem=density.size,
         unitfluxpropelem=unit_flux,
         stdvunitfluxpropelem=stdv_log_flux / log_range,
@@ -213,26 +219,27 @@ def retr_dictpropelemtmpl(residual, variance, templates, flux_minimum, flux_maxi
     )
 
 
+def template_birth_proposal_from_counts(observed_counts, baseline_counts, templates, flux_minimum, flux_maximum,
+                                        *args, variance_floor=1.0, **kwargs):
+    """Build a template proposal using floored observed counts as the variance."""
+    return retr_dictpropelemtmpl(observed_counts - baseline_counts, np.maximum(observed_counts, variance_floor),
+                                templates, flux_minimum, flux_maximum, *args, **kwargs)
+
+
 def _retr_pdfntruncunit(unit, mean, stdv):
     """Normal density truncated to the unit interval."""
-    from scipy.stats import norm
-
-    mass = norm.cdf((1.0 - mean) / stdv) - norm.cdf(-mean / stdv)
-    return np.exp(-0.5 * ((unit - mean) / stdv) ** 2) / (np.sqrt(2.0 * np.pi) * stdv * mass)
+    return truncated_unit_normal_density(unit, mean, stdv)
 
 
 def retr_drawpropelemtmpl(gdat):
     """Draw unit-cube element parameters from the template-matched density."""
-    from scipy.stats import truncnorm
-
-    index = min(int(np.searchsorted(gdat.cdfnposipropelem, np.random.rand())),
-                gdat.numbposipropelem - 1)
+    index = bounded_cdf_index(gdat.cdfnposipropelem, np.random.rand(), gdat.numbposipropelem - 1)
     unit = np.random.rand(gdat.numbparapropelem)
     unit[gdat.indxposipropelem] = (index + np.random.rand()) / gdat.numbposipropelem
     if np.random.rand() < gdat.fracgauspropelem:
         mean = gdat.unitfluxpropelem[index]
         stdv = gdat.stdvunitfluxpropelem
-        unit[gdat.indxfluxpropelem] = truncnorm.rvs(-mean / stdv, (1.0 - mean) / stdv, loc=mean, scale=stdv)
+        unit[gdat.indxfluxpropelem] = draw_truncated_unit_normal(mean, stdv)
     return unit
 
 
@@ -259,4 +266,5 @@ __all__ = [
     "retr_dictpropelemtmpl",
     "retr_drawpropelemtmpl",
     "retr_lpdfpropelemtmpl",
+    "template_birth_proposal_from_counts",
 ]

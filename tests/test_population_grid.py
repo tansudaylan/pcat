@@ -4,6 +4,35 @@ import pytest
 from pcat import plot_population_grid
 
 
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_population_diagonal_reuses_nan_percentiles(dtype, monkeypatch):
+    import matplotlib.pyplot as plt
+    from unittest.mock import Mock
+    from pcat import population_grid
+    from tdpy.statistics import scalar_percentiles
+
+    samples = np.array([[0.], [1.], [np.nan], [3.], [4.]], dtype=dtype)
+    original = samples.copy()
+    shared = Mock(wraps=scalar_percentiles)
+    monkeypatch.setattr(population_grid, 'scalar_percentiles', shared)
+    figure, axis = plt.subplots()
+    try:
+        population_grid._plot_population_diag(
+            0, axis, [samples], None, None, True, [['x', '']], ['self'],
+            np.array([0]), ['black'], ['o'], [None], False, [10],
+            bins=[np.linspace(-1., 5., 7)],
+        )
+        expected = [np.nanpercentile(samples[:, 0], percentile) for percentile in (2.5, 16., 84., 97.5)]
+        np.testing.assert_array_equal([line.get_xdata()[0] for line in axis.lines], expected)
+        shared.assert_called_once()
+        np.testing.assert_equal(shared.call_args.args[0], samples[:, 0])
+        assert shared.call_args.args[1] == (2.5, 16., 84., 97.5)
+        assert shared.call_args.kwargs == {'ignore_nan': True}
+        np.testing.assert_equal(samples, original)
+    finally:
+        plt.close(figure)
+
+
 @pytest.mark.parametrize('plot_kind', ['corner', 'histogram', 'pair'])
 @pytest.mark.parametrize('container', [list, np.asarray])
 def test_population_grid_preserves_reference_draw_coordinates(tmp_path, monkeypatch, plot_kind, container):
@@ -81,7 +110,7 @@ def test_population_grid_writes_corner_histogram_and_pair_plots(tmp_path, monkey
         return save(figure, path, **kwargs)
 
     monkeypatch.setattr(plt.Figure, 'savefig', capture_and_save)
-    options = {} if inherit else {'typeplotback': typeplotback}
+    options = {} if inherit else {'typevisuback': typeplotback}
     outer_theme = typeplotback if inherit else ('dark' if typeplotback == 'white' else 'white')
     with plot_style(outer_theme):
         original = dict(plt.rcParams)
@@ -93,7 +122,7 @@ def test_population_grid_writes_corner_histogram_and_pair_plots(tmp_path, monkey
         assert dict(plt.rcParams) == original
 
     names = {path.name for path in tmp_path.glob('*.png')}
-    extension = 'test_dark' if typeplotback == 'dark' else 'test'
+    extension = 'test_darktheme' if typeplotback == 'dark' else 'test'
     assert f'pmar_{extension}_scatscat.png' in names
     assert {f'hist_p00{k}_{extension}.png' for k in range(3)} <= names
     assert any(name.startswith(f'pmar_p001_p000_{extension}') for name in names)
@@ -150,3 +179,45 @@ def test_population_grid_lof_annotations_label_outliers(tmp_path, monkeypatch):
     assert len(annotations) == 10
     assert 'sample_59' in annotations
     assert estimators[0].n_neighbors == samples.shape[0] - 1
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_population_pair_reuses_finite_mask_for_annotations(dtype, monkeypatch):
+    import matplotlib.pyplot as plt
+    from unittest.mock import Mock
+    from pcat import population_grid
+    from tdpy.statistics import finite_pair_mask
+
+    samples = np.array([[0.2, 0.3], [np.nan, 0.4], [0.5, np.inf], [0.8, 0.7]], dtype=dtype)
+    original = samples.copy()
+    labels = np.array(['first', 'nan', 'inf', 'last'])
+    monkeypatch.setattr(np.random, 'rand', lambda size: np.full(size, 0.5))
+
+    def render():
+        figure, axis = plt.subplots()
+        try:
+            population_grid._plot_population_pair(
+                1, 0, axis, np.array([[0., 1.], [0., 1.]]), None, [samples],
+                None, None, False, None, ['self', 'self'], False, None,
+                np.array(['scat']), np.array([0]), ['black'], [10], 'minmax',
+                ['first', 'nan', 'inf', 'last'], ['o'], [None], [None], False,
+                listlablsamp=[labels], boolcbar=False,
+            )
+            return [(text.get_text(), text.xy) for text in axis.texts], axis.collections[1].get_offsets().copy()
+        finally:
+            plt.close(figure)
+
+    monkeypatch.setattr(population_grid, 'finite_pair_mask',
+                        lambda first, second: np.isfinite(first) & np.isfinite(second))
+    expected_labels, expected_points = render()
+    shared = Mock(wraps=finite_pair_mask)
+    monkeypatch.setattr(population_grid, 'finite_pair_mask', shared)
+    actual_labels, actual_points = render()
+
+    assert actual_labels == expected_labels
+    assert [label for label, _ in actual_labels] == ['first', 'last']
+    np.testing.assert_array_equal(actual_points, expected_points)
+    np.testing.assert_array_equal(samples, original)
+    shared.assert_called_once()
+    np.testing.assert_array_equal(shared.call_args.args[0], samples[:, 0])
+    np.testing.assert_array_equal(shared.call_args.args[1], samples[:, 1])

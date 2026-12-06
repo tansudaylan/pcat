@@ -6,10 +6,11 @@ from __future__ import annotations
 from tdpy.verbosity import print
 
 import argparse
-from datetime import datetime, timezone
-import hashlib
 import json
 from tdpy.cli import add_plot_arguments, add_smoke_argument
+from tdpy.paths import utc_microsecond_timestamp
+from tdpy.serialization import file_sha256, sha256_bytes
+from pcat.paths import prefix_visual_filename
 import sys
 from pathlib import Path
 
@@ -149,7 +150,7 @@ def run_reproduction(smoke: bool = False, typefileplot: str = "png",
     from pcat.sampling import sample
 
     configuration = build_configuration(smoke, typefileplot, quick)
-    configuration["strgcnfg"] = RUN_NAME + "_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    configuration["strgcnfg"] = RUN_NAME + "_" + utc_microsecond_timestamp()
     return sample(**configuration)
 
 
@@ -179,7 +180,10 @@ def render_source_frames(posterior: object, *, provenance: dict | None = None) -
     maximum = max(float(np.arcsinh(counts.max())), minimum + np.finfo(float).eps)
     output_directory = OUTPUT_ROOT / "visuals"
     output_directory.mkdir(parents=True, exist_ok=True)
-    time_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    time_tag = utc_microsecond_timestamp()
+    manifest_path = OUTPUT_ROOT / "data" / f"pcat_fermi_ngpc_frames_{time_tag}.json"
+    if manifest_path.exists() or manifest_path.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite {manifest_path}")
     paths = []
     snapshots = animation_states(posterior, require_nonzero_catalog=True)
     phase_labels = animation_phase_labels(snapshots)
@@ -204,25 +208,27 @@ def render_source_frames(posterior: object, *, provenance: dict | None = None) -
         axis.grid(False)
         figure.colorbar(artist, ax=axis, label="asinh(total mock counts)", shrink=0.8)
         path = output_directory / f"fermi_ngpc_sources_{time_tag}_swep{snapshot['cntrswep']:09d}.png"
-        if path.exists():
-            raise FileExistsError(f"Refusing to overwrite {path}")
+        path = prefix_visual_filename(path)
         print(f"Writing to {path}...")
-        figure.savefig(path, dpi=200, bbox_inches="tight", facecolor="white")
-        plt.close(figure)
+        try:
+            with path.open('xb') as output:
+                figure.savefig(output, format='png', dpi=200, bbox_inches="tight", facecolor="white")
+        finally:
+            plt.close(figure)
         paths.append(path)
     manifest = {
         "input_kind": "simulated Daylan+2017 northern Galactic cap mock",
         "projection": "sum over every energy bin and event class",
         "count_cube_shape": list(data.shape),
-        "count_cube_sha256": hashlib.sha256(data.tobytes()).hexdigest(),
+        "count_cube_sha256": sha256_bytes(data.tobytes()),
         "projected_count_min": float(counts.min()), "projected_count_max": float(counts.max()),
         "display_limits_asinh": [minimum, maximum],
         "native_frame_paths": [path.name for path in paths],
-        "native_frame_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths},
-        "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "native_frame_sha256": {path.name: file_sha256(path) for path in paths},
+        "source_sha256": file_sha256(Path(__file__)),
         "native_run_provenance": provenance,
     }
-    manifest_path = output_directory / f"fermi_ngpc_frames_{time_tag}.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {manifest_path}...")
     with manifest_path.open("x", encoding="utf-8") as output:
         json.dump(manifest, output, indent=2)

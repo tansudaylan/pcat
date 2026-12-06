@@ -1,21 +1,26 @@
 """Native plotting functions for PCAT posterior products."""
 
 from tdpy.verbosity import print
+import os
 
 from dataclasses import dataclass
-import hashlib
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from tdpy.numerics import arithmetic_midpoint, has_masked_or_complex_values
 from tdpy.util import save_figure
 from tdpy.plotting import apply_plot_theme, plot_background_colors
+from tdpy.serialization import file_sha256
+from tdpy.statistics import finite_pair_mask
 
 from .diagnostics import (
     autocorrelation_time, binomial_wilson_interval, catalog_count_transitions, gelman_rubin,
 )
+from .paths import prefix_visual_filename
 
 
 EXAMPLES_ROOT = Path(__file__).resolve().parents[1] / "examples"
@@ -39,8 +44,10 @@ def plot_lens_image_fit(
     two-dimensional and broadcast only within the observed image shape.
     Variance must broadcast to that shape and be finite and positive at
     unmasked pixels. Explicit masked pixels retain their residual mask.
-    The shared count limit uses unmasked observed pixels, ignoring NaNs.
-    At least one observed pixel must be unmasked.
+    The shared count limits use unmasked observed pixels, ignoring NaNs.
+    Negative observations extend the lower limit below zero.
+    At least one observed pixel must be finite and unmasked; unmasked
+    infinities are rejected.
     Two integer image inputs are subtracted exactly before conversion for
     residual scaling; their displayed pixel arrays remain unchanged.
     """
@@ -55,6 +62,12 @@ def plot_lens_image_fit(
         raise ValueError("Lens images must be nonempty two-dimensional arrays")
     if np.broadcast_shapes(observed.shape, model.shape) != observed.shape:
         raise ValueError("Lens-model shape must broadcast to the observed image shape")
+    observed_values = np.ma.asarray(observed).compressed()  # [electron pixel^-1]
+    if not observed_values.size:
+        raise ValueError("Observed lens image must contain at least one unmasked pixel")
+    if (observed_values.dtype.kind not in 'iuf' or np.isinf(observed_values).any()
+            or not np.isfinite(observed_values).any()):
+        raise ValueError("Observed lens image must contain finite unmasked pixels and no infinities")
     variance_values = np.ma.asarray(variance).compressed()
     if (variance_values.dtype.kind not in 'iuf' or not np.isfinite(variance_values).all()
             or np.any(variance_values <= 0)):
@@ -69,16 +82,14 @@ def plot_lens_image_fit(
     half_width_arcsec = observed.shape[1] * pixel_scale_arcsec / 2.0  # [arcsec]
     half_height_arcsec = observed.shape[0] * pixel_scale_arcsec / 2.0  # [arcsec]
     extent = (-half_width_arcsec, half_width_arcsec, -half_height_arcsec, half_height_arcsec)
-    observed_values = np.ma.asarray(observed).compressed()  # [electron pixel^-1]
-    if not observed_values.size:
-        raise ValueError("Observed lens image must contain at least one unmasked pixel")
-    count_limit = np.nanpercentile(observed_values, 99.5)  # [electron pixel^-1]
+    count_minimum = min(0.0, np.nanmin(observed_values))  # [electron pixel^-1]
+    count_limit = max(0.0, np.nanpercentile(observed_values, 99.5))  # [electron pixel^-1]
     figure, axes = plt.subplots(1, 3, figsize=(12, 4), constrained_layout=True)
     for axis, image, title, bounds, colorbar_label in zip(
         axes,
         (observed, model, residual),
         ("Simulated observation", "PCAT median model", "Standardized residual"),
-        ((0.0, count_limit), (0.0, count_limit), (-5.0, 5.0)),
+        ((count_minimum, count_limit), (count_minimum, count_limit), (-5.0, 5.0)),
         ("Electrons [pixel$^{-1}$]", "Electrons [pixel$^{-1}$]", "Residual [$\\sigma$]"),
     ):
         shown = axis.imshow(
@@ -293,7 +304,12 @@ def plot_posterior_convergence(state, output_directory: Path, typefileplot: str 
 
     if typefileplot not in ("png", "pdf"):
         raise ValueError("typefileplot must be 'png' or 'pdf'")
-    fixed = np.asarray(state.listpostparagenrscalbase, dtype=float)
+    fixed_samples = state.listpostparagenrscalbase
+    count_samples = getattr(state, "listpostnumbelem", None)
+    if any(has_masked_or_complex_values(values)
+           for values in (fixed_samples, count_samples) if values is not None):
+        raise ValueError("Convergence samples must be unmasked and real")
+    fixed = np.asarray(fixed_samples, dtype=float)
     if fixed.ndim == 1:
         fixed = fixed[:, None]
     if fixed.ndim != 2 or fixed.shape[0] < 2:
@@ -467,45 +483,55 @@ def plot_posterior_convergence(state, output_directory: Path, typefileplot: str 
 POSTERIOR_ANIMATION_PANELS = (
     PosteriorAnimationPanel(
         "Unbinned Gaussian mixture | event catalog",
-        "unbinned_gaussian_mixture/visuals/gmix_events_swep*.png",
+        "unbinned_gaussian_mixture/visuals/gmix_events*_swep*.png",
+        manifest_pattern="unbinned_gaussian_mixture/data/unbinned_gmm_frames_*.json",
+        manifest_key="native",
     ),
     PosteriorAnimationPanel(
         "Daylan+2017 NG cap mock | Fermi-LAT point sources",
         "daylan+2017_fermi_point_sources/visuals/fermi_ngpc_sources_*_swep*.png",
-        manifest_pattern="daylan+2017_fermi_point_sources/visuals/fermi_ngpc_frames_*.json",
+        manifest_pattern="daylan+2017_fermi_point_sources/data/fermi_ngpc_frames_*.json",
         manifest_key="native",
     ),
     PosteriorAnimationPanel(
         "JWST/MIRI NGC 7027 | observed spectral fit",
         "jwst_miri_ngc7027_line_catalog/visuals/jwst_spectrum_fit_*_swep*.png",
-        manifest_pattern="jwst_miri_ngc7027_line_catalog/visuals/jwst_miri_ngc7027_run_*.json",
+        manifest_pattern="jwst_miri_ngc7027_line_catalog/data/jwst_miri_ngc7027_run_*.json",
         manifest_key="spectral",
     ),
     PosteriorAnimationPanel(
         "Stellar light curve | variable-count rotating starspots",
-        "variable_number_stellar_spots/visuals/stellar_spot_photometry_swep*.png",
+        "variable_number_stellar_spots/visuals/stellar_spot_photometry*swep*.png",
+        manifest_pattern="variable_number_stellar_spots/data/stellar_spot_frames_*.json",
+        manifest_key="native",
     ),
     PosteriorAnimationPanel(
         "PCAT logo",
         static_image="docs/_static/pcat_logo.png",
     ),
     PosteriorAnimationPanel(
-        "Roman/WFI detector image | strong-lens arc and compact counterimage",
-        "roman_strong_lens_perturber_catalog/visuals/roman_wfi_lensed_posterior_swep*.png",
+        "Simulated Roman/WFI detector image | strong-lens arc and compact counterimage",
+        "roman_strong_lens_perturber_catalog/visuals/roman_wfi_lensed_posterior*swep*.png",
+        manifest_pattern="roman_strong_lens_perturber_catalog/data/roman_wfi_lens_frames_*.json",
+        manifest_key="native",
     ),
     PosteriorAnimationPanel(
         "Simulated photometry | PCAT flare catalog",
         "variable_number_stellar_flares/visuals/flare_photometry_*_swep*.png",
-        manifest_pattern="variable_number_stellar_flares/visuals/flare_collage_run_*.json",
+        manifest_pattern="variable_number_stellar_flares/data/flare_collage_run_*.json",
         manifest_key="native",
     ),
     PosteriorAnimationPanel(
         "Simulated RV | variable-number exoplanets",
-        "variable_number_exoplanets_radial_velocity/visuals/rv_posterior_swep*.png",
+        "variable_number_exoplanets_radial_velocity/visuals/rv_posterior*swep*.png",
+        manifest_pattern="variable_number_exoplanets_radial_velocity/data/rv_posterior_frames_*.json",
+        manifest_key="native",
     ),
     PosteriorAnimationPanel(
         "Simulated TTV | transit-time series",
         "transit_timing_variations/visuals/ttv_posterior_*_swep*.png",
+        manifest_pattern="transit_timing_variations/data/ttv_posterior_frames_*.json",
+        manifest_key="native",
     ),
 )
 
@@ -529,10 +555,19 @@ def _animation_frame_paths(
         return [path]
     if panel.pattern is None:
         raise ValueError(f"{panel.label} needs a frame pattern or static image.")
-    paths = sorted(examples_root.glob(panel.pattern))
+    pattern = Path(panel.pattern)
+    prefixed_pattern = pattern.with_name('pcat_' + pattern.name)
+    paths = sorted(set(examples_root.glob(panel.pattern)) | set(examples_root.glob(str(prefixed_pattern))))
     if panel.manifest_pattern:
-        manifests = sorted(examples_root.glob(panel.manifest_pattern))
+        manifest_pattern = Path(panel.manifest_pattern)
+        prefixed_manifest_pattern = manifest_pattern.with_name('pcat_' + manifest_pattern.name)
+        manifests = sorted(set(examples_root.glob(panel.manifest_pattern)) |
+                           set(examples_root.glob(str(prefixed_manifest_pattern))),
+                           key=lambda path: (path.name.removeprefix('pcat_'), path.name.startswith('pcat_')))
         if manifests:
+            if (len(manifests) > 1 and
+                    manifests[-1].name.removeprefix('pcat_') == manifests[-2].name.removeprefix('pcat_')):
+                raise RuntimeError(f"Ambiguous prefixed and historical frame manifests: {manifests[-2]}, {manifests[-1]}")
             manifest = manifests[-1]
             print(f"Reading from {manifest}...")
             record = json.loads(manifest.read_text(encoding="utf-8"))
@@ -541,11 +576,17 @@ def _animation_frame_paths(
             if not isinstance(names, list) or len(names) < 2:
                 raise RuntimeError(f"Rerun the observed-spectrum example to record its frame manifest: {manifest}")
             paths = []
+            seen_names = set()
             for name in names:
                 if not isinstance(name, str) or Path(name).name != name:
                     raise RuntimeError("Invalid observed-spectrum frame path")
-                path = manifest.parent / name
-                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != hashes.get(name):
+                if name in seen_names:
+                    raise RuntimeError(f"Manifest contains a duplicate frame path: {name}")
+                seen_names.add(name)
+                if not (fnmatchcase(name, pattern.name) or fnmatchcase(name, prefixed_pattern.name)):
+                    raise RuntimeError(f"Recorded frame does not match the panel frame pattern: {name}")
+                path = examples_root / Path(panel.pattern).parent / name
+                if not path.is_file() or file_sha256(path) != hashes.get(name):
                     raise RuntimeError(f"Observed-spectrum frame differs from its recorded provenance: {path}")
                 paths.append(path)
     if len(paths) < 2:
@@ -793,7 +834,7 @@ def make_posterior_animation_collage(
 
 def plot_gelman_rubin(path, statistics, typefileplot='pdf', typeplotback=None):
     """Save a nonempty finite real R-hat distribution without dropping values."""
-    if np.ma.is_masked(statistics) or np.iscomplexobj(statistics):
+    if has_masked_or_complex_values(statistics):
         raise ValueError("R-hat statistics must be unmasked finite real values")
     values = np.asarray(statistics)
     if not values.size or values.dtype.kind not in 'iuf' or not np.isfinite(values).all():
@@ -831,10 +872,11 @@ def _output_path(path, name, typefileplot):
     """Return the output path for a named PCAT posterior grid."""
     if typefileplot not in ("png", "pdf"):
         raise ValueError("typefileplot must be 'png' or 'pdf'")
-    output_path = Path(f"{path}_{name}")
+    path = str(path)
+    output_path = Path(path + name if path.endswith(("/", os.sep)) else f"{path}_{name}")
     if output_path.suffix not in (".png", ".pdf"):
         output_path = output_path.with_suffix(f".{typefileplot}")
-    return output_path
+    return prefix_visual_filename(output_path)
 
 
 def plot_grid(
@@ -850,9 +892,15 @@ def plot_grid(
     typeplotback=None,
     return_figure=False,
     allow_missing=False,
+    *,
+    typevisuback=None,
     **kwargs,
 ):
     """Plot projections, optionally retaining missing features with per-panel masks."""
+    if typevisuback is not None:
+        if typeplotback is not None and plot_background_colors(typeplotback) != plot_background_colors(typevisuback):
+            raise ValueError('typevisuback and typeplotback must agree')
+        typeplotback = typevisuback
     background, foreground = plot_background_colors(typeplotback)
     samples = np.asarray(listpara)
     if samples.size == 0:
@@ -935,7 +983,7 @@ def plot_grid(
             else:
                 selected = np.ones(samples.shape[0], dtype=bool)
                 if allow_missing:
-                    selected = np.isfinite(samples[:, column]) & np.isfinite(samples[:, row])
+                    selected = finite_pair_mask(samples[:, column], samples[:, row])
                 if scales[column] == "log":
                     selected &= samples[:, column] > 0
                 if scales[row] == "log":
@@ -1012,6 +1060,8 @@ def plot_grid(
         hspace=0.08,
     )
     output_path = _output_path(path, name, typefileplot)
+    if background == 'black' and 'darktheme' not in output_path.stem.split('_'):
+        output_path = output_path.with_name(output_path.stem + '_darktheme' + output_path.suffix)
     apply_plot_theme(figure, typeplotback)
     print(f"Writing to {output_path}...")
     figure.savefig(
@@ -1193,7 +1243,7 @@ def plot_proposal_ledger(state, output_path, typefileplot="png", number_windows=
     burn_count = int(getattr(state, "numbburn", 0) or 0)
     edges = np.linspace(0, sweep[-1] + 1, number_windows + 1)
     window = np.clip(np.searchsorted(edges, sweep, side="right") - 1, 0, number_windows - 1)
-    centers = 0.5 * (edges[1:] + edges[:-1])
+    centers = arithmetic_midpoint(edges[1:], edges[:-1])
     present = [index for index in range(names.size) if np.any(move_index == index)]
 
     figure, axes = plt.subplots(1, 2, figsize=(11, 4.2), facecolor="white",
@@ -1454,7 +1504,7 @@ def plot_catalog_trace(state, output_path, position="elin", amplitude="flux", po
     side = figure.add_subplot(grid[0, 1], sharey=axis)
     bins = np.histogram_bin_edges(pooled, bins=60)
     counts, _ = np.histogram(pooled, bins=bins)
-    side.barh(0.5 * (bins[1:] + bins[:-1]), counts / len(catalogs), height=np.diff(bins),
+    side.barh(arithmetic_midpoint(bins[1:], bins[:-1]), counts / len(catalogs), height=np.diff(bins),
               color="#2166AC")
     side.set(xlabel="Expected elements\nper bin")
     side.tick_params(labelleft=False)
@@ -1472,7 +1522,7 @@ def plot_catalog_trace(state, output_path, position="elin", amplitude="flux", po
 def plot_condensed_catalog_trace(state, output_path, position="xpos", amplitude="flux",
                                  population=0, position_label=None, amplitude_label=None,
                                  typefileplot="png"):
-    """Plot condensed-source positions and amplitudes against retained sample index."""
+    """Plot condensed-source positions and amplitudes against each chain's MCMC time."""
     condensed = getattr(state, "dictglob", {}).get("liststkscond")
     if not condensed:
         raise ValueError("The state stores no condensed catalog")
@@ -1483,7 +1533,12 @@ def plot_condensed_catalog_trace(state, output_path, position="xpos", amplitude=
     for source in condensed:
         if source.get("population") != population:
             continue
-        indices = np.asarray(source.get("sample_index", []), dtype=int).ravel()
+        raw_indices = source.get("sample_index", [])
+        if has_masked_or_complex_values(raw_indices):
+            raise ValueError("Condensed catalog sample indices must be nonnegative integers")
+        indices = np.asarray(raw_indices).ravel()
+        if indices.size and (indices.dtype.kind not in "iu" or (indices < 0).any()):
+            raise ValueError("Condensed catalog sample indices must be nonnegative integers")
         source_positions = np.asarray(source.get(position, []), dtype=float).ravel()
         source_amplitudes = np.asarray(source.get(amplitude, []), dtype=float).ravel()
         if indices.size != source_positions.size or indices.size != source_amplitudes.size:
@@ -1501,13 +1556,37 @@ def plot_condensed_catalog_trace(state, output_path, position="xpos", amplitude=
             or not np.isfinite(amplitudes).all()):
         raise ValueError("Condensed catalog trace values must be finite with nonnegative sample indices")
 
-    figure, axis = plt.subplots(figsize=(9, 4.8), facecolor="white")
-    shown = axis.scatter(sample_indices, positions, c=amplitudes, s=12, cmap="viridis",
-                         linewidths=0, rasterized=True)
-    axis.set(xlabel="Retained sample index", ylabel=position_label or position,
-             title="Condensed catalog trace")
-    axis.grid(False)
-    figure.colorbar(shown, ax=axis, label=amplitude_label or amplitude)
+    chain_count = int(getattr(state, "numbproc", 1))
+    if chain_count < 1:
+        raise ValueError("The state must have at least one chain")
+    retained_indices = sample_indices // chain_count
+    saved_sweeps = getattr(state, "indxswepsave", None)
+    if saved_sweeps is None:
+        times = retained_indices
+        time_label = "Retained sample index"
+    else:
+        if has_masked_or_complex_values(saved_sweeps):
+            raise ValueError("Saved sweep indices must cover the condensed catalog samples")
+        saved_sweeps = np.asarray(saved_sweeps)
+        if (saved_sweeps.ndim != 1 or saved_sweeps.dtype.kind not in "iu"
+                or (saved_sweeps < 0).any() or retained_indices.max() >= saved_sweeps.size):
+            raise ValueError("Saved sweep indices must cover the condensed catalog samples")
+        times = saved_sweeps[retained_indices]
+        time_label = "MCMC sweep"
+
+    figure, axes = plt.subplots(2, 1, figsize=(9, 5.6), sharex=True, facecolor="white")
+    for chain in np.unique(sample_indices % chain_count):
+        selected = sample_indices % chain_count == chain
+        color = plt.get_cmap("tab10")(chain % 10)
+        for axis, values in zip(axes, (positions, amplitudes)):
+            axis.scatter(times[selected], values[selected], color=color, s=12,
+                         label=f"Chain {chain + 1}", linewidths=0, rasterized=True)
+    axes[0].set(ylabel=position_label or position, title="Condensed catalog trace")
+    axes[1].set(xlabel=time_label, ylabel=amplitude_label or amplitude)
+    if chain_count > 1:
+        axes[0].legend(**LEGEND_STYLE)
+    for axis in axes:
+        axis.grid(False)
     figure.tight_layout()
     return _save_view(figure, output_path, typefileplot)
 

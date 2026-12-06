@@ -1,31 +1,17 @@
-import astropy.io.fits
 import h5py
 import numpy as np
 
 from pcat import sampling
 
 
-def test_jump_proposal_redraws_element_without_changing_dimension(tmp_path):
+def test_jump_proposal_redraws_element_without_changing_dimension(tmp_path, synthetic_spectrum, synthetic_line_model):
     """The dimension-preserving 'jump' proposal type (indxproptype 5) should be usable,
     should never carry a nonzero Jacobian or transition-probability correction (since it
     does not change the number of elements), and should be accepted some of the time."""
-    edges = np.linspace(1.8e5, 1.82e5, 41)
-    width = np.diff(edges)
-    centers = 0.5 * (edges[1:] + edges[:-1])
-    counts = np.round(1000. + 800. * np.exp(-0.5 * ((centers - 1.81e5) / 60.)**2))
-    exposure = 1. / width
-    path_inpt = tmp_path / 'jump_proposal' / 'data' / 'inpt'
-    path_inpt.mkdir(parents=True)
-    astropy.io.fits.writeto(path_inpt / 'sbrt.fits', counts[:, None, None, None].astype(float))
-    astropy.io.fits.writeto(path_inpt / 'expo.fits', exposure[:, None, None])
+    edges, _ = synthetic_spectrum('jump_proposal')
 
     sampling.sample(
-        typeexpr='fire', typedata='inpt', strgexprsbrt='sbrt.fits', typeexpo='file', strgexpo='expo.fits',
-        binsenerfull=edges, spectype=['voig'], spatdisttype=['line'], typeelem=['lghtlinevoig'],
-        dictfitt={'typeelem': ['lghtlinevoig'], 'spectype': ['voig'],
-                  'sbrtbacknorm': [np.full((edges.size - 1, 1, 1), 1000.)], 'listnamediff': ['back0000']},
-        limtparaelem={'flux': (1e3, 1e6), 'sigm': (20., 200.), 'gamm': (1., 50.)},
-        maxmgangdata=1e-4, anlytype='spec', fittminmnumbelempop0=0, fittmaxmnumbelempop0=3,
+        **synthetic_line_model(edges), fittmaxmnumbelempop0=3,
         inittype='rand', typeseed=0, numbproc=1, probjump=0.3, probstud=0.2,
         numbswep=3000, numbsamp=300, boolmakeplot=False, boolmakeplotinit=False,
         booldiag=False, typeverb=0, pathbase=str(tmp_path / 'jump_proposal'), strgcnfg='jump_proposal',

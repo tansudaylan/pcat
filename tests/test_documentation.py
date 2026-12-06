@@ -79,14 +79,24 @@ def test_pyproject_build_metadata_preserves_declared_requirements(tmp_path, monk
             assert f'pcat/{module.name}' in paths
 
 
-def test_readme_local_images_exist():
-    readme_path = REPOSITORY_ROOT / "README.md"
+@pytest.mark.parametrize('readme_name', ['README.md', 'examples/README.md'])
+def test_readme_local_images_exist(readme_name):
+    readme_path = REPOSITORY_ROOT / readme_name
     print(f"Reading from {readme_path}...")
     image_paths = re.findall(r"!\[[^]]*\]\((?!https?://)([^)]+)\)", readme_path.read_text())
 
     assert image_paths
     for image_path in image_paths:
-        assert (REPOSITORY_ROOT / image_path).is_file(), image_path
+        assert (readme_path.parent / image_path).is_file(), image_path
+
+
+def test_documentation_local_images_exist():
+    for page in DOCS_ROOT.glob('*.rst'):
+        image_paths = re.findall(r'^\s*\.\.\s*(?:image|figure)::\s+(\S+)',
+                                 page.read_text(), flags=re.MULTILINE)
+        for image_path in image_paths:
+            if not image_path.startswith(('https://', 'http://')):
+                assert (page.parent / image_path).is_file(), (page, image_path)
 
 
 def test_documentation_pages_are_in_the_toctree():
@@ -115,9 +125,9 @@ def test_readthedocs_examples_show_real_spectrum_and_flare_results():
         "jwst_miri_ngc7027_line_catalog/visuals/jwst_miri_ngc7027_spectrum_fit_20261025_175318.png",
         "jwst_miri_ngc7027_line_catalog/visuals/jwst_miri_ngc7027_line_catalog_samples_20261025_175318.png",
         "jwst_miri_ngc7027_line_catalog/visuals/jwst_miri_ngc7027_line_count_posterior_20261025_175318.png",
-        "variable_number_stellar_flares/visuals/variable_number_stellar_flares_light_curve_fit.png",
-        "variable_number_stellar_flares/visuals/variable_number_stellar_flares_catalog_samples.png",
-        "variable_number_stellar_flares/visuals/variable_number_stellar_flares_count_posterior.png",
+        "variable_number_stellar_flares/visuals/variable_number_stellar_flares_light_curve_fit_20261001_181148.png",
+        "variable_number_stellar_flares/visuals/variable_number_stellar_flares_catalog_samples_20261001_181148.png",
+        "variable_number_stellar_flares/visuals/variable_number_stellar_flares_count_posterior_20261001_181148.png",
     )
 
     for relative_image in relative_images:
@@ -147,8 +157,10 @@ def test_catalog_association_example_documents_false_discovery_rate():
 
     assert "source completeness and target-catalog purity/false-discovery rate" in readme
     assert "completeness, purity, and false-discovery rate" in examples
-    assert "calculated with Pergamon" in readme
+    assert "using Pergamon where all its metrics are defined" in readme
+    assert "empty-denominator fractions are undefined" in readme
     assert "Pergamon" in examples
+    assert "many-to-many match does not establish" in examples
 
 
 def test_every_example_script_has_a_notebook():
@@ -368,8 +380,13 @@ def test_documentation_separates_likelihoods_from_catalog_products():
     assert "fixed Gaussian" in capabilities
     assert inspect.signature(sampling.init).parameters["boolcondcatl"].default is True
     assert "default ``boolcondcatl=True``" in capabilities
+    assert "compatibility error" in capabilities
+    assert "Retained catalogs with zero elements produce an empty condensed catalog." in capabilities
+    assert "Missing posterior\nsamples or a compatibility error" in capabilities
+    assert "An empty\nposterior catalog or a compatibility error" not in capabilities
     assert re.search(r"Set\s+``boolcondcatl=False``", likelihoods)
     assert "does not spatially condense one-dimensional line,\nflare, or Keplerian catalogs" in likelihoods
+    assert "compatibility errors can leave" in likelihoods
     assert "Every transdimensional model produces a catalog" in likelihoods
     assert "Condensation and either kind of association are posterior" in likelihoods
     assert "The maintained" in likelihoods
@@ -462,6 +479,8 @@ def test_documented_output_layout_matches_runtime(tmp_path):
     assert Path(retr_pathrun(tmp_path, "example")) == expected
     assert "project_root / \"pcat_runs\" / \"gaussian_mixture_catalog\"" in outputs
     assert "retained_sample_count = state.numbsamp" in outputs
+    assert "mcmc_proposal_likelihood_changes.png" in outputs
+    assert "listpostdeltllikprop" in outputs
 
 
 def test_documentation_lists_every_maintained_example():
@@ -555,6 +574,23 @@ def test_readme_separates_sampler_utilities_from_applications():
     assert "Dynamic convergence-based stopping" not in applications
 
 
+def test_source_plane_documentation_matches_current_notebook():
+    notebook_path = REPOSITORY_ROOT / 'examples' / 'simulated_hst_strong_lens' / 'simulated_hst_strong_lens.ipynb'
+    notebook = json.loads(notebook_path.read_text())
+    code = '\n'.join(''.join(cell['source']) for cell in notebook['cells'] if cell['cell_type'] == 'code')
+    assert 'run_source_plane_chains' in code
+    assert 'run_joint_source_subhalo' in code
+    assert 'subhalo_components' in code
+    readme = (REPOSITORY_ROOT / 'README.md').read_text()
+    guide = (DOCS_ROOT / 'examples.rst').read_text()
+    assert 'current notebook fits source-plane clumps behind a fixed lens' in readme
+    assert 'current notebook fits source-plane clumps behind a fixed lens' in guide
+    assert 'opt-in joint catalog' in readme
+    assert 'opt-in joint catalog' in guide
+    assert 'historical two-population run' in readme
+    assert 'historical two-population run' in guide
+
+
 def test_variable_planet_rv_example_is_linked_and_describes_variable_catalog():
     examples = REPOSITORY_ROOT / "examples" / "variable_number_exoplanets_radial_velocity"
     readme = (REPOSITORY_ROOT / "README.md").read_text()
@@ -578,9 +614,9 @@ def test_variable_planet_rv_example_is_linked_and_describes_variable_catalog():
     assert "run_example_script" in notebook_code
     assert "display_example_visuals" in notebook_code
     for filename in (
-        "variable_number_exoplanets_rv_count_posterior.png",
-        "variable_number_exoplanets_rv_phase_folded.png",
-        "variable_number_exoplanets_rv_catalog_samples.png",
+        "variable_number_exoplanets_rv_count_posterior_20261001_182239.png",
+        "variable_number_exoplanets_rv_phase_folded_20261001_182239.png",
+        "variable_number_exoplanets_rv_catalog_samples_20261001_182239.png",
     ):
         assert filename in readme
         assert filename in example_readme
@@ -602,21 +638,21 @@ def test_documentation_distinguishes_posterior_and_candidate_animations():
     for source in (sampling, outputs, readme, example_readme):
         assert "boolmakeanimprop" in source
     for source in (sampling, outputs, readme, example_guide, example_readme):
-        assert "proposal_candidates.gif" in source
-        assert "proposal_sequence.gif" in source
+        assert "pcat_proposal_candidates.gif" in source
+        assert "pcat_proposal_sequence.gif" in source
     sampling_text = " ".join(sampling.split())
     assert "Each frame shows a proposed state and its acceptance outcome." in sampling_text
     assert "Only retained chain states enter posterior samples." in sampling_text
     assert "including rejected candidates" in outputs
     assert "makeanim=True" in outputs
     assert "numbburn" in outputs
-    assert "proposal_sequence.gif" in example_script
-    assert "proposal_candidates.gif" in example_script
-    assert "examples/proposal_state_animation/visuals/proposal_sequence_20261025_181311.gif" in readme
-    assert "examples/proposal_state_animation/visuals/proposal_candidates_20261025_181311.gif" in readme
+    assert "pcat_proposal_sequence.gif" in example_script
+    assert "pcat_proposal_candidates.gif" in example_script
+    assert "visuals/pcat_proposal_sequence_20261025_181311.gif" in readme
+    assert "visuals/pcat_proposal_candidates_20261025_181311.gif" in readme
     for animation_name in ("proposal_sequence.gif", "proposal_candidates.gif"):
         stem = animation_name.removesuffix(".gif")
-        assert f"../examples/proposal_state_animation/visuals/{stem}_20261025_181311.gif" in example_guide
+        assert f"../visuals/pcat_{stem}_20261025_181311.gif" in example_guide
 
 
 def test_point_source_example_accepts_isolated_output_and_seed(tmp_path, monkeypatch):
@@ -645,6 +681,54 @@ def test_student_t_proposal_and_target_specific_efficiency_are_documented():
     assert "their sum must not exceed one" in sampling
     assert "student_t" in example
     assert "ESS per second" in sampling
+
+
+def test_burn_in_bimodal_likelihood_uses_stable_equal_weight_mixture():
+    import runpy
+    from types import SimpleNamespace
+    import numpy as np
+    from scipy.special import logsumexp
+
+    namespace = runpy.run_path(REPOSITORY_ROOT / 'examples/burn_in_strategies/burn_in_strategies.py')
+    likelihood = namespace['benchmark_log_likelihood']
+    state = SimpleNamespace(burn_problem='bimodal')
+    for position in (-6.0, -2.0, 0.0, 2.0, 6.0):
+        components = -0.5 * ((position - np.array([-2.0, 2.0])) / 0.35) ** 2
+        expected = logsumexp(components) - np.log(2.0)
+        assert likelihood(state, 'fitt', np.array([position])) == pytest.approx(expected, abs=1e-14)
+    with np.errstate(over='ignore'):
+        assert np.isneginf(likelihood(state, 'fitt', np.array([1e155])))
+
+
+def test_burn_in_benchmark_reuses_local_timestamp(tmp_path, monkeypatch):
+    import runpy
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import tdpy.paths as paths
+
+    script = REPOSITORY_ROOT / 'examples/burn_in_strategies/burn_in_strategies.py'
+    print(f'Reading from {script}...')
+    namespace = runpy.run_path(script)
+    state = namespace['run_benchmark'].__globals__
+    instant = datetime(2026, 11, 1, 1, 30, 0)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = instant
+    monkeypatch.setattr(paths, 'datetime', clock)
+    assert state['local_second_timestamp'] is paths.local_second_timestamp
+    shared = Mock(wraps=paths.local_second_timestamp)
+    monkeypatch.setitem(state, 'local_second_timestamp', shared)
+    monkeypatch.setitem(state, 'EXAMPLE_PATH', tmp_path)
+    monkeypatch.setitem(state, 'uuid4', Mock(return_value=SimpleNamespace(hex='abcdef0123456789')))
+    sampler = Mock(side_effect=RuntimeError('stop before sampling'))
+    monkeypatch.setattr(state['sampling'], 'sample_fixed', sampler)
+    with pytest.raises(RuntimeError, match='stop before sampling'):
+        namespace['run_benchmark'](40)
+    assert sampler.call_args.kwargs['pathbase'] == tmp_path / 'data' / 'benchmark_20261101_013000_abcdef01'
+    shared.assert_called_once_with()
+    clock.now.assert_called_once_with()
+    state['uuid4'].assert_called_once_with()
+    assert not list(tmp_path.iterdir())
 
 
 def test_burn_in_benchmark_preserves_prior_runs_and_figures(tmp_path, monkeypatch):
@@ -866,7 +950,7 @@ def test_jacobian_example_is_linked_and_documents_unclipped_acceptance():
 
     assert "visuals/jacobian_acceptance_effect_20261025_181311.png" in readme
     assert "visuals/parameterization_jacobian_jumps_20261025_181311.gif" in readme
-    assert "parameterization_jacobian_jumps.gif" in sampling
+    assert "parameterization_jacobian_jumps_20261011_140127.gif" in sampling
     assert "make_parameterization_jump_animation" in script
     assert animation.is_file()
     with Image.open(animation) as gif:
@@ -924,9 +1008,9 @@ def test_burn_in_options_and_comparison_are_documented():
     assert "listpostfacttmpr" in outputs
     assert "burn_in_strategies" in examples
     for name in (
-        "burn_in_posterior_comparison.png",
-        "burn_in_performance_comparison.png",
-        "burn_in_temperature_schedule.png",
+        "burn_in_posterior_comparison_20261011_035955.png",
+        "burn_in_performance_comparison_20261011_035955.png",
+        "burn_in_temperature_schedule_20261011_035955.png",
     ):
         assert name in readme
 

@@ -3,7 +3,6 @@
 from tdpy.verbosity import print
 
 import argparse
-import hashlib
 import json
 import platform
 import time
@@ -12,9 +11,13 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.special import expit, logsumexp, logit
+from scipy.special import expit, logit
+from tdpy.serialization import file_sha256
+from tdpy.statistics import sum_squared_normalized_residuals
 
 from pcat import NeuralElementProposal
+from pcat.diagnostics import binomial_wilson_interval
+from pcat.neural_proposals import normalized_log_weights
 from examples.neural_proposal_efficiency.point_source_detection import (
     BACKGROUND_BOUNDS, IMAGE_SHAPE, MAXIMUM_FLUX, PIXEL_NOISE,
     PSF_SIGMA, SOURCE_PIXELS, point_source_templates,
@@ -167,8 +170,8 @@ def _exact_posterior(observations, design):
     first, second = np.meshgrid(axis, axis, indexing="ij")
     coefficients = np.column_stack((first.ravel(), second.ravel()))
     residual = _center_image(observations, design)[None, :] - coefficients @ design.T
-    log_probability = -0.5 * np.sum((residual / NOISE) ** 2, axis=1)
-    probability = np.exp(log_probability - logsumexp(log_probability)).reshape(
+    log_probability = -0.5 * sum_squared_normalized_residuals(residual, NOISE, axis=1)
+    probability = normalized_log_weights(log_probability).reshape(
         GRID_SIZE, GRID_SIZE
     )
     return axis, probability
@@ -204,13 +207,10 @@ def _weighted_interval(axis, probability, dimension, mass=0.9):
 def _wilson_interval(successes, trials, z=1.96):
     if trials < 1 or successes < 0 or successes > trials:
         raise ValueError("successes and trials must define a valid binomial sample.")
-    fraction = successes / trials
-    denominator = 1.0 + z**2 / trials
-    center = (fraction + z**2 / (2.0 * trials)) / denominator
-    radius = z * np.sqrt(
-        fraction * (1.0 - fraction) / trials + z**2 / (4.0 * trials**2)
-    ) / denominator
-    return [float(center - radius), float(center + radius)]
+    if z == 0:
+        fraction = float(successes / trials)
+        return [fraction, fraction]
+    return list(binomial_wilson_interval(successes, trials, z_score=z))
 
 
 def _bootstrap_median_interval(values, seed, draws=10000):
@@ -386,7 +386,7 @@ def _run(arguments):
         ],
         "summary": summary,
         "scenes": scenes,
-        "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "source_sha256": file_sha256(Path(__file__)),
     }
     print(f"Writing to {arrays_path}...")
     np.savez_compressed(
@@ -439,6 +439,9 @@ def _plot_example(example, path):
         frameon=True, fancybox=True, framealpha=1.0, edgecolor="black",
     )
     figure.patch.set_facecolor("white")
+    from pcat.paths import prefix_visual_filename
+
+    path = prefix_visual_filename(path)
     print(f"Writing to {path}...")
     figure.savefig(path, dpi=300, bbox_inches="tight", facecolor="white")
     plt.close(figure)

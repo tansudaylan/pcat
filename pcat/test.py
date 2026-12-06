@@ -15,17 +15,6 @@ import traceback as trbk
 from astropy.io import fits as fits
 
 
-if not hasattr(tdpy, "retr_labltotlsing") and hasattr(tdpy, "retr_labltotl"):
-    tdpy.retr_labltotlsing = tdpy.retr_labltotl
-
-
-if not hasattr(tdpy.util, "mexp"):
-    def _mexp_compat(valu):
-        return f"{valu:g}"
-
-    tdpy.util.mexp = _mexp_compat
-
-
 def _normalize_legacy_pcat_args(dictargs):
 
     dictnorm = dict(dictargs)

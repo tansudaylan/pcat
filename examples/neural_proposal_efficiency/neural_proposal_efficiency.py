@@ -23,11 +23,13 @@ import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 from pcat import NeuralElementProposal, sampling
+from pcat.diagnostics import catalog_count_probabilities
 from pcat.demo import configure_example_style
 from tdpy.cli import add_smoke_argument
 from pcat.main import retr_pathrun
-from pcat.radial_velocity import retr_dictpcatrvel, retr_llik_rvel, retr_matrdesi, retr_perdcirc
+from pcat.radial_velocity import retr_dictpcatrvel, retr_llik_rvel, retr_matrdesi, retr_perdcirc, sum_keplerian_radial_velocity
 from tdpy.exoplanet import keplerian_radial_velocity
+from tdpy.grids import unit_interval_midpoints
 
 EXAMPLE_PATH = Path(__file__).resolve().parent
 RUNS_PATH = EXAMPLE_PATH / "data"
@@ -57,17 +59,14 @@ def _draw_planets(unit, maximum_period):
 def _render_planets(time_observed, planets, reference_time):
     if len(planets) == 0:
         return np.zeros_like(time_observed, dtype=float)
-    return np.sum(
-        keplerian_radial_velocity(time_observed[:, None], *np.asarray(planets).T, reference_time),
-        axis=1,
-    )
+    return sum_keplerian_radial_velocity(time_observed, *np.asarray(planets).T, reference_time)
 
 
 def _condition_feature(time_observed, velocity, reference_time, maximum_period):
     """Return a fixed log-periodogram feature vector for the data-conditioned proposal."""
     velocity = np.asarray(velocity, dtype=float)
     period_grid = MINIMUM_PERIOD * (maximum_period / MINIMUM_PERIOD) ** (
-        (np.arange(128) + 0.5) / 128
+        unit_interval_midpoints(128)
     )
     design = retr_matrdesi(time_observed, np.zeros(time_observed.size, dtype=int), False, reference_time)
     improvement, amplitude, phase = retr_perdcirc(
@@ -359,8 +358,8 @@ def _run_sampler(
         "seed": int(seed),
         "count_samples": counts.tolist(),
         "likelihood_samples": likelihood.tolist(),
-        "count_probability": (
-            np.bincount(counts, minlength=MAXIMUM_PLANETS + 1).astype(float) / counts.size
+        "count_probability": catalog_count_probabilities(
+            counts, minlength=MAXIMUM_PLANETS + 1
         ).tolist(),
         "count_ess": ess,
         "likelihood_ess": likelihood_ess,
@@ -683,6 +682,9 @@ def _plot_results(results, run_id, *, typefileplot="png"):
         axis.grid(False)
     figure.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
     path = VISUALS_PATH / f"{run_id}_efficiency.{typefileplot}"
+    from pcat.paths import prefix_visual_filename
+
+    path = prefix_visual_filename(path)
     VISUALS_PATH.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {path}...")
     figure.savefig(path, dpi=300, bbox_inches="tight", facecolor="white")

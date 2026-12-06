@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import numpy as np
 from astropy.convolution import Gaussian2DKernel, convolve_fft
+from tdpy.statistics import normalize_by_sum
 
 
 def make_gaussian_scene(
@@ -59,7 +60,7 @@ def make_gaussian_scene(
             * ((x_grid - x_position) ** 2 + (y_grid - y_position) ** 2)
             / intrinsic_sigma_pixels**2
         )
-        source_image += flux_rate * profile / profile.sum()
+        source_image += normalize_by_sum(flux_rate * profile, reference=profile)
     return source_image
 
 

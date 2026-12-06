@@ -17,6 +17,50 @@ BENCHMARK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BENCHMARK)
 
 
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('container', ['array', 'list'])
+@pytest.mark.parametrize(('count', 'columns'), [(0, 5), (1, 4), (1, 5), (3, 5)])
+def test_neural_catalog_render_reuses_shared_keplerian_sum(dtype, container, count, columns, monkeypatch):
+    from unittest.mock import Mock
+    from pcat.radial_velocity import sum_keplerian_radial_velocity
+    from tdpy.exoplanet import keplerian_radial_velocity
+
+    time = np.array([3., 5., 8., 13.], dtype=dtype)
+    planet_array = np.array([[3., 2., .1, .2, .3], [7., 1., .3, .4, .5],
+                             [11., 4., 0., .6, .7]], dtype=dtype)[:count, :columns]
+    planets = planet_array.tolist() if container == 'list' else planet_array.copy()
+    original_time = time.copy()
+    original_planets = np.asarray(planets).copy()
+    if count:
+        expected = np.sum(keplerian_radial_velocity(time[:, None], *np.asarray(planets).T, 4.5), axis=1)
+    else:
+        expected = np.zeros_like(time, dtype=float)
+    assert BENCHMARK.sum_keplerian_radial_velocity is sum_keplerian_radial_velocity
+    shared = Mock(wraps=sum_keplerian_radial_velocity)
+    monkeypatch.setattr(BENCHMARK, 'sum_keplerian_radial_velocity', shared)
+    actual = BENCHMARK._render_planets(time, planets, 4.5)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == expected.dtype
+    assert shared.call_count == (1 if count else 0)
+    np.testing.assert_array_equal(time, original_time)
+    np.testing.assert_array_equal(np.asarray(planets), original_planets)
+
+
+@pytest.mark.parametrize('columns', [4, 5])
+def test_neural_catalog_render_preserves_flat_planet_arguments(columns):
+    from tdpy.exoplanet import keplerian_radial_velocity
+
+    time = np.array([3., 5., 8.])
+    planets = [3., 2., .1, .2, .3][:columns]
+    expected = np.sum(keplerian_radial_velocity(time[:, None], *np.asarray(planets).T, 4.5), axis=1)
+    np.testing.assert_array_equal(BENCHMARK._render_planets(time, planets, 4.5), expected)
+
+
+def test_neural_catalog_render_rejects_excess_components():
+    with pytest.raises(TypeError):
+        BENCHMARK._render_planets(np.array([1., 2.]), np.ones((1, 6)), 0.)
+
+
 def test_count_ess_rejects_constant_chain_and_is_bounded_by_sample_count():
     assert BENCHMARK._count_ess(np.ones(100)) == 0.0
     assert BENCHMARK._count_ess(np.ones(3)) == 0.0
@@ -39,6 +83,27 @@ def test_rv_condition_feature_has_fixed_finite_periodogram_shape():
 
     assert feature.shape == (512,)
     assert np.isfinite(feature).all()
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_rv_condition_feature_reuses_unit_midpoints(dtype, monkeypatch):
+    from unittest.mock import Mock
+    from tdpy.grids import unit_interval_midpoints
+
+    time = np.linspace(0., 50., 40, dtype=dtype)  # [day]
+    velocity = 3. * np.sin(time)  # [m/s]
+    original_time, original_velocity = time.copy(), velocity.copy()
+    assert BENCHMARK.unit_interval_midpoints is unit_interval_midpoints
+    monkeypatch.setattr(BENCHMARK, 'unit_interval_midpoints', lambda count: (np.arange(count) + 0.5) / count)
+    expected = BENCHMARK._condition_feature(time, velocity, 0., 100.)
+    shared = Mock(wraps=unit_interval_midpoints)
+    monkeypatch.setattr(BENCHMARK, 'unit_interval_midpoints', shared)
+    actual = BENCHMARK._condition_feature(time, velocity, 0., 100.)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(time, original_time)
+    np.testing.assert_array_equal(velocity, original_velocity)
+    shared.assert_called_once_with(128)
 
 
 def test_catalog_state_summary_is_permutation_invariant_and_handles_empty_catalogs():

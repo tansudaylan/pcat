@@ -48,31 +48,44 @@ after sampling. Both `plot_grid` and `plot_population_grid` accept
 `typeplotback`. Dark population-grid outputs use a `_dark` suffix to avoid
 reusing cached light plots.
 
-![Eight changing PCAT inference views and the centered PCAT logo](examples/pcat_posterior_samples.gif)
+![Eight changing PCAT inference views and the centered PCAT logo](examples/pcat_posterior_samples_20261130_030916.gif)
 
-Each synchronized frame combines eight evolving inference views with the
-static PCAT logo in the center. Each source retains its own recorded sampling
-stage. The source sequences have different
-lengths and are spread across a common display timeline. The observed JWST
-panel uses retained posterior draws throughout, so the collage does not assign
-one global burn-in or convergence stage. The panels show an unbinned Gaussian mixture of
+Each frame combines eight evolving inference views. The sequences come from
+independent runs and are spread across a common display timeline, so their sampling
+stages need not coincide. The observed JWST panel shows the initial draw, burn-in,
+and posterior states from a 400-sweep pilot. Longer chains and between-chain
+comparisons are needed to assess convergence. For panels with frame manifests,
+the collage checks recorded filenames against the panel pattern, rejects duplicate
+paths, and verifies frame hashes. Source counts come from the posterior catalogs.
+The panels show an unbinned Gaussian mixture of
 simulated events, Daylan+2017 northern Galactic cap Fermi-LAT point sources,
 the observed JWST/MIRI NGC 7027 spectral fit, a stellar light curve with a
 variable number of rotating starspots, and the Roman/WFI lens's outer arc and
 compact inner counterimage, plus stellar flares, radial velocities, and transit
-times. The Roman source is one extended Gaussian. The simulation includes no
-independent point source. Time-series and spectral axes remain fixed across frames. The
-publication-inspired simulations illustrate PCAT's sampling behavior and do not
-reproduce published posterior values.
+times. In the 20261025_195902 flare sequence, the simulated data range from 4,780 to
+6,952 counts per bin. One intermediate model contains zero flares, a valid
+catalog state rather than missing data. The Roman source is one extended Gaussian. The simulation includes no
+independent point source. Time-series and spectral axes remain fixed across frames.
+The panels use examples from published applications with their own model inputs
+and runs; the displayed posterior samples come from the runs described here.
+
+New RV, spot, and Roman lens animation runs retain earlier frames and record each
+run's frame names and hashes. The collage uses the latest manifest when one is
+present.
 
 The flare sequence uses 720 simulated photometric bins. PCAT allows the catalog
-to contain zero sources while the observed counts remain in the data.
+to contain zero sources while the observed counts remain in the data. New flare
+collage runs select nonempty catalog snapshots and require at least two; the
+standalone frame renderer can still show the full recorded history. This display
+selection leaves zero-flare catalogs in the inference. Assess convergence from
+the full traces and independent runs.
 
 The Fermi panel sums the saved mock counts over three energy bins and two event
 classes, with one fixed asinh scale across all frames. Its displayed sequence
 comes from worker 0 of a 40-source simulation with 10,000 sweeps and 1,000
 retained catalogs. Frame and source-state hashes identify that replay. A merged
-final state is absent, and this short chain carries no convergence claim.
+final state is absent. Independent runs and trace comparisons are needed to
+assess this chain's convergence.
 
 ## Every proposed state
 
@@ -92,7 +105,7 @@ and jump moves.
 
 Run the example to generate timestamped GIFs directly under
 `examples/proposal_state_animation/visuals/`. Native run folders retain
-`proposal_sequence.gif` and `proposal_candidates.gif` alongside their frames.
+`pcat_proposal_sequence.gif` and `pcat_proposal_candidates.gif` alongside their frames.
 The example copies them to timestamped display names without replacing earlier
 chains or animations.
 
@@ -100,13 +113,13 @@ chains or animations.
 python examples/proposal_state_animation/proposal_state_animation.py --numbswep 120
 ```
 
-![Every PCAT proposal candidate, including rejected states](examples/proposal_state_animation/visuals/proposal_candidates_20261025_181311.gif)
+![Every PCAT proposal candidate, including rejected states](visuals/pcat_proposal_candidates_20261025_181311.gif)
 
 The matching retained-state sequence from the same short simulated Voigt-line
 run is shown below. It contains frames only at `numbswepplot` cadence, while the
 candidate animation contains all 120 sweeps.
 
-![Retained PCAT chain states at plotting cadence](examples/proposal_state_animation/visuals/proposal_sequence_20261025_181311.gif)
+![Retained PCAT chain states at plotting cadence](visuals/pcat_proposal_sequence_20261025_181311.gif)
 
 The displayed run attempted 20 within-model, 9 birth, 40 death, 8 split,
 31 merge, and 12 jump moves. It accepted 25 and rejected 95. The candidate
@@ -162,7 +175,7 @@ python examples/image_forward_model/image_forward_model.py --typefileplot png
 python examples/image_forward_model/image_forward_model.py --typefileplot png --bokeh
 ```
 
-![Simulated source scene, Gaussian PSF, and predicted detector image](examples/image_forward_model/visuals/pcat_image_forward_model.png)
+![Simulated source scene, Gaussian PSF, and predicted detector image](examples/image_forward_model/visuals/pcat_image_forward_model_20261011_042013.png)
 
 Install `python -m pip install -e '.[bokeh]'` to create the interactive companion at `examples/image_forward_model/visuals/pcat_image_forward_model.html`.
 
@@ -449,9 +462,9 @@ The variable-planet radial-velocity example produces the following fixed-paramet
 and planet-count traces from its short demonstration chain. They show how to
 inspect mixing. The run is too short to establish convergence.
 
-![Fixed-parameter posterior trace from simulated radial velocities](examples/variable_number_exoplanets_radial_velocity/visuals/fixed_parameter_trace.png)
+![Fixed-parameter posterior trace from simulated radial velocities](examples/variable_number_exoplanets_radial_velocity/visuals/fixed_parameter_trace_20261001_022131.png)
 
-![Variable planet-count posterior trace from simulated radial velocities](examples/variable_number_exoplanets_radial_velocity/visuals/element_count_trace.png)
+![Variable planet-count posterior trace from simulated radial velocities](examples/variable_number_exoplanets_radial_velocity/visuals/element_count_trace_20261001_022131.png)
 
 ### Information estimates
 
@@ -519,17 +532,17 @@ in `posterior_arrays.npz`. The example's `load_benchmark()` function reads those
 two files for replotting without unpickling the likelihood callback. Use a new
 figure run tag when creating another layout so the earlier images stay intact.
 
-![PCAT burn-in and proposal comparison](examples/burn_in_strategies/visuals/burn_in_posterior_comparison.png)
+![PCAT burn-in and proposal comparison](examples/burn_in_strategies/visuals/burn_in_posterior_comparison_20261011_035955.png)
 
-![PCAT burn-in performance comparison](examples/burn_in_strategies/visuals/burn_in_performance_comparison.png)
+![PCAT burn-in performance comparison](examples/burn_in_strategies/visuals/burn_in_performance_comparison_20261011_035955.png)
 
-![PCAT burn-in inverse-temperature schedule](examples/burn_in_strategies/visuals/burn_in_temperature_schedule.png)
+![PCAT burn-in inverse-temperature schedule](examples/burn_in_strategies/visuals/burn_in_temperature_schedule_20261011_035955.png)
 
 For the intentionally underscaled correlated-Gaussian proposals, tempered plus
 adaptive burn-in raises the effective sample size from 4.5 to 11.4 and reduces
 the retained-mean error from 0.97 to 0.24. The Student-t mixture also reaches
 the second mode more often, but is less efficient on the correlated Gaussian.
-These values describe short controlled simulations, not universal rankings.
+These results apply to the stated proposal scales and simulated targets.
 
 `typeopti="hess"` estimates curvature with finite differences to initialize
 proposal scales. It leaves the starting state unchanged. PCAT has no
@@ -582,6 +595,14 @@ python examples/sampler_comparison_emcee_dynesty/sampler_comparison_emcee_dynest
 
 ### [Daylan et al. (2018) Strong-lens subhalos](examples/daylan+2018_strong_lens_subhalos/)
 
+### [Source-plane clumps behind a lens](examples/simulated_hst_strong_lens/simulated_hst_strong_lens.ipynb)
+
+The current notebook fits source-plane clumps behind a fixed lens using a synthetic image. It compares simulated counts, a retained model, residuals, and source-count fractions from four chains. The lens, PSF, and clump width are fixed.
+
+An opt-in joint catalog also samples source clumps and lens-plane dark-matter subhalos modeled as cored point masses in a synthetic image. It uses a truncated Poisson prior for the total count and displays per-chain count fractions and R-hat for each population. In a checked four-chain run of 120,000 steps per chain, count R-hat was 1.004 for clumps and 1.000 for subhalos. Summed source flux, summed subhalo Einstein radius, and background had R-hat values below 1.002. These aggregate statistics do not establish convergence of individual positions. The macro lens, PSF, clump width and subhalo core size are fixed.
+
+A historical two-population run used a separate implementation. Four short chains gave count R-hat values of 2.882 for clumps and 1.015 for subhalos. The clump counts disagreed across chains.
+
 ### [Keplerian signals in radial-velocity data](examples/variable_number_exoplanets_radial_velocity/variable_number_exoplanets_radial_velocity.ipynb)
 
 ``pcat.radial_velocity.retr_dictpcatrvel`` configures a transdimensional search
@@ -609,11 +630,11 @@ python examples/variable_number_exoplanets_radial_velocity/variable_number_exopl
 python examples/variable_number_exoplanets_radial_velocity/variable_number_exoplanets_radial_velocity.py --smoke
 ```
 
-![Posterior probability for the number of simulated planets](examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_count_posterior.png)
+![Posterior probability for the number of simulated planets](examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_count_posterior_20261001_182239.png)
 
-![Phase-folded posterior RV models](examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_phase_folded.png)
+![Phase-folded posterior RV models](examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_phase_folded_20261001_182239.png)
 
-![PCAT planet signals across posterior catalogs](examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_catalog_samples.png)
+![PCAT planet signals across posterior catalogs](examples/variable_number_exoplanets_radial_velocity/visuals/variable_number_exoplanets_rv_catalog_samples_20261001_182239.png)
 
 ### Roman strong-lens catalogs
 
@@ -623,7 +644,7 @@ The executable example uses the compact PCAT Roman benchmark to simulate 100 str
 python examples/roman_strong_lens_perturber_catalog/roman_strong_lens_perturber_catalog.py --typefileplot png
 ```
 
-![Simulated Roman strong-lens catalog benchmark](examples/roman_strong_lens_perturber_catalog/visuals/roman_strong_lens_perturber_catalog.png)
+![Simulated Roman strong-lens catalog benchmark](examples/roman_strong_lens_perturber_catalog/visuals/roman_strong_lens_perturber_catalog_20260930_183720.png)
 
 For the fixed seed, the approximate catalog classifier recovers 38% of injected perturbers above a posterior threshold of 0.5, with a 68% Wilson interval of 31% to 45%. It produces no false positives among the 50 null lenses, with an upper interval bound of 2%, and localizes 84% of injected perturbers to the correct candidate position. The mean one-perturber posterior probability is 0.37 for injected systems and $4.6\times10^{-5}$ for null systems. These values characterize this clearly labeled simulation and are not forecasts from real Roman observations.
 
@@ -639,7 +660,7 @@ python examples/mejiro_roman_strong_lens/mejiro_roman_strong_lens.py --smoke
 
 Omit ``--smoke`` for the full 60,000-sweep run. The example also compares the posterior fit with the simulated exposure:
 
-![Mejiro Roman strong-lens exposure, PCAT posterior-median model, and standardized residual](examples/mejiro_roman_strong_lens/visuals/mejiro_roman_lens_image_fit.png)
+![Mejiro Roman strong-lens exposure, PCAT posterior-median model, and standardized residual](examples/mejiro_roman_strong_lens/visuals/mejiro_roman_lens_image_fit_20261001_192406.png)
 
 ### Model misspecification
 
@@ -685,7 +706,7 @@ The simulation uses 0.2 arcsec pixels and 0.7 arcsec Gaussian seeing. PCAT
 samples the Einstein radius and two source coordinates with a Poisson image
 likelihood.
 
-![Synthetic Rubin-like cluster-lens observation, PCAT model, and residual](examples/simulated_rubin_cluster_lens/visuals/rubin_cluster_image_fit.png)
+![Synthetic Rubin-like cluster-lens observation, PCAT model, and residual](examples/simulated_rubin_cluster_lens/visuals/rubin_cluster_image_fit_20260930_122827.png)
 
 The example fixes the source morphology, total brightness, sky background, and
 seeing at their injected values. It omits foreground galaxy light, neighboring

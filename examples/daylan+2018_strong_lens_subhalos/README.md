@@ -15,6 +15,8 @@ python 'examples/daylan+2018_strong_lens_subhalos/daylan+2018_strong_lens_subhal
 ```
 
 Use `--typefileplot pdf` for PDF output or `--smoke` for a short pipeline check.
+With `--fresh`, an existing run is moved to a unique folder under
+`data/run_history/` before the new run starts.
 The two fits write separately under `examples/daylan+2018_strong_lens_subhalos/daylan2018_catalog/`
 and `examples/daylan+2018_strong_lens_subhalos/daylan2018_one_subhalo/`. A full run may take a long
 time. Check chain convergence before interpreting its posterior figures.
@@ -25,3 +27,9 @@ transdimensional versus fixed-catalog *analysis*, not the paper's numerical
 posterior values or its exact Figures 5-19. PCAT currently skips some
 specialized final lens posterior products, including the mass-function and
 mass-fraction figures, when the required derived quantities are unavailable.
+
+Earlier cached HST results may have used an observation-dependent fitted-count
+rescaling that has been removed. Recompute those results before interpreting
+them. The default short mock can produce an empty count image; the native
+fixed-catalog test uses an intentionally artificial exposure to exercise the
+sampler and does not establish convergence or observational performance.

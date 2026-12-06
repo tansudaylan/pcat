@@ -3,7 +3,9 @@
 import numpy as np
 from scipy.special import logsumexp
 from scipy.stats import multivariate_normal, norm
-from tdpy.numerics import logmeanexp
+from tdpy.numerics import has_masked_or_complex_values, logmeanexp
+
+from tdpy.numerics import wilson_interval_from_fraction
 
 
 def binomial_wilson_interval(successes, trials, z_score=1.0):
@@ -57,12 +59,8 @@ def binomial_wilson_interval(successes, trials, z_score=1.0):
         return 0.0, float(z_squared / (trials + z_squared))
     if successes == trials:
         return float(trials / (trials + z_squared)), 1.0
-    denominator = 1.0 + z_squared / trials
-    center = (fraction + z_squared / (2.0 * trials)) / denominator
-    half_width = z_score * np.sqrt(
-        fraction * (1.0 - fraction) / trials + z_squared / (4.0 * trials**2)
-    ) / denominator
-    return float(center - half_width), float(center + half_width)
+    lower, upper = wilson_interval_from_fraction(fraction, trials, z_score)
+    return float(lower), float(upper)
 
 
 def _normalize_trace_scale(values):
@@ -83,7 +81,7 @@ def gelman_rubin(chains):
     (NaN). Missing samples are not filled or dropped.
     Extreme magnitudes use the same binary normalization as autocorrelation.
     """
-    if np.ma.is_masked(chains) or np.iscomplexobj(chains):
+    if has_masked_or_complex_values(chains):
         return np.nan
     values = np.asarray(chains, dtype=float)
     if values.ndim != 2 or min(values.shape) < 2 or not np.isfinite(values).all():
@@ -116,7 +114,7 @@ def autocorrelation_time(samples, typeverb=0, atcrtype='maxm', verbtype=None):
     correlations = np.full((flat.shape[1], lag_count), np.nan)
     times = np.full(flat.shape[1], np.nan)
     for parameter_index, series in enumerate(flat.T):
-        if np.ma.is_masked(series) or np.iscomplexobj(series):
+        if has_masked_or_complex_values(series):
             continue
         series = np.asarray(series, dtype=float)
         if not np.isfinite(series).all():
@@ -139,7 +137,7 @@ def autocorrelation_time(samples, typeverb=0, atcrtype='maxm', verbtype=None):
 
 def _evaluate_log_density(callback, samples):
     values = callback(samples)
-    if np.ma.is_masked(values) or np.iscomplexobj(values):
+    if has_masked_or_complex_values(values):
         raise ValueError("log-density callbacks must return unmasked real values")
     values = np.asarray(values, dtype=float)
     if values.shape != (samples.shape[0],):
@@ -158,7 +156,7 @@ def estimate_kl_divergence(samples, log_density_p, log_density_q):
     estimates are not clipped at zero. Exact power-of-two scaling protects
     representable means and uncertainties from intermediate overflow or underflow.
     """
-    if np.ma.is_masked(samples) or np.iscomplexobj(samples):
+    if has_masked_or_complex_values(samples):
         raise ValueError("samples must contain unmasked real values")
     values = np.asarray(samples, dtype=float)
     if values.ndim == 2:
@@ -236,7 +234,7 @@ def estimate_mutual_information(
     marginal density fitting, independence assumption, or zero clipping is
     performed. The KL estimator supplies chain-aware Monte Carlo uncertainty.
     """
-    if np.ma.is_masked(samples) or np.iscomplexobj(samples):
+    if has_masked_or_complex_values(samples):
         raise ValueError("samples must contain unmasked real values")
     values = np.asarray(samples, dtype=float)
     if values.ndim not in (2, 3):
@@ -260,6 +258,22 @@ def estimate_mutual_information(
         "standard_error": result["standard_error"],
         "effective_sample_size": result["effective_sample_size"],
     }
+
+
+def catalog_count_probabilities(counts, minlength=0):
+    """Return normalized probabilities for sampled nonnegative catalog sizes."""
+    if np.ma.is_masked(counts):
+        raise ValueError("Catalog counts must be unmasked nonnegative integers.")
+    values = np.asarray(counts)
+    if values.ndim != 1 or not values.size or values.dtype.kind not in "iu":
+        raise ValueError("Catalog counts must be a nonempty one-dimensional integer array.")
+    if np.any(values < 0) or int(values.max()) > np.iinfo(np.intp).max:
+        raise ValueError("Catalog counts must be nonnegative and fit platform indices.")
+    if (isinstance(minlength, (bool, np.bool_))
+            or not isinstance(minlength, (int, np.integer)) or minlength < 0):
+        raise ValueError("minlength must be a nonnegative integer.")
+    frequencies = np.bincount(values.astype(np.intp, copy=False), minlength=int(minlength))
+    return frequencies.astype(float) / values.size
 
 
 def catalog_count_transitions(chains):

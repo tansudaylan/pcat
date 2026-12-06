@@ -17,10 +17,35 @@ import shutil
 
 import astropy.io.fits
 import numpy as np
-import scipy.stats
+from tdpy.grids import unit_interval_midpoints
 from tdpy.numerics import logmeanexp, midpoint_bin_edges
+from tdpy.statistics import cumulative_sum_fraction, standard_gaussian_integral, sum_log_density, sum_of_products, weighted_squared_sum
+from tdpy.time_series import adjacent_increase_mask
+
+from tdpy.astro import days_per_julian_year
+
+from tdpy.exoplanet import keplerian_radial_velocity, unwrapped_orbital_angle
 
 from .main import retr_pathrun
+from .proposals import bounded_cdf_index, draw_truncated_unit_normal, gaussian_peak_profile, truncated_unit_normal_density
+
+
+def inverse_variance_with_jitter(standard_deviation, jitter):
+    """Return inverse variance for independent uncertainty and jitter in the same units."""
+    return 1. / (standard_deviation**2 + jitter**2)
+
+
+def sum_keplerian_radial_velocity(time, period, semi_amplitude, eccentricity, argument_periastron,
+                                  mean_anomaly_reference, time_reference=0.0):
+    """Sum Keplerian RV components [m/s] at the given times [day]."""
+    return np.sum(keplerian_radial_velocity(time[:, None], period, semi_amplitude, eccentricity,
+                                            argument_periastron, mean_anomaly_reference, time_reference), axis=1)
+
+
+def retr_rvelplan(time, planets, timerefr):
+    """Sum a planet table's Keplerian RV [m/s] at the given times [day]."""
+    return sum_keplerian_radial_velocity(time, planets[:, 0], planets[:, 1], planets[:, 2],
+                                        planets[:, 3], planets[:, 4], timerefr)
 
 
 def retr_matrdesi(time, indxinst, boollinetren, timerefr):
@@ -29,7 +54,7 @@ def retr_matrdesi(time, indxinst, boollinetren, timerefr):
     matrdesi = (indxinst[:, None] == np.arange(numbinst)[None, :]).astype(float)
     if boollinetren:
         # trend slope per year keeps the matrix well conditioned [yr]
-        matrdesi = np.column_stack((matrdesi, (time - timerefr) / 365.25))
+        matrdesi = np.column_stack((matrdesi, (time - timerefr) / days_per_julian_year()))
     return matrdesi
 
 
@@ -40,16 +65,16 @@ def retr_llik_rvelmarg(resi, stdv, matrdesi, listjitt):
     dropped. Returns a scalar.
     """
     # inverse variances for each jitter value, shape (numbjitt, numbdata) [s^2/m^2]
-    weig = 1. / (stdv[None, :]**2 + listjitt[:, None]**2)
+    weig = inverse_variance_with_jitter(stdv[None, :], listjitt[:, None])
     # matrix products are much faster than the equivalent einsum for many data points
     matrfish = np.stack([matrdesi.T @ (weigjitt[:, None] * matrdesi) for weigjitt in weig])
     vectproj = (weig * resi[None, :]) @ matrdesi
-    chsqfull = np.sum(weig * resi[None, :]**2, axis=1)
+    chsqfull = weighted_squared_sum(resi[None, :], weig, axis=1)
     # chi-squared after projecting out the best-fitting linear nuisances
     chsqredu = chsqfull - np.einsum('jp,jp->j', vectproj, np.linalg.solve(matrfish, vectproj[:, :, None])[:, :, 0])
     _, logdfish = np.linalg.slogdet(matrfish)
     numbline = matrdesi.shape[1]
-    llik = -0.5 * chsqredu - 0.5 * logdfish + 0.5 * np.sum(np.log(weig), axis=1) - \
+    llik = -0.5 * chsqredu - 0.5 * logdfish + 0.5 * sum_log_density(weig, axis=1) - \
            0.5 * (resi.size - numbline) * np.log(2. * np.pi)
     # log-uniform prior over the jitter grid
     return logmeanexp(llik)
@@ -73,23 +98,25 @@ def retr_perdcirc(time, rvel, stdv, matrdesi, peri, timerefr, jitt=2.):
     signal is ``ampl * cos(2 pi (time - timerefr) / peri + phas)``; the linear nuisances in
     ``matrdesi`` are fit jointly. ``jitt`` [m/s] is added in quadrature to the uncertainties.
     """
-    weig = 1. / (stdv**2 + jitt**2)
+    weig = inverse_variance_with_jitter(stdv, jitt)
     # remove the linear nuisances first so that the per-period fit needs only a 2x2 solve
     matrfish = matrdesi.T @ (weig[:, None] * matrdesi)
     coef = np.linalg.solve(matrfish, matrdesi.T @ (weig * rvel))
     resi = rvel - matrdesi @ coef
     proj = matrdesi @ np.linalg.solve(matrfish, (weig[:, None] * matrdesi).T)
-    phas = 2. * np.pi * (time[None, :] - timerefr) / peri[:, None]
+    phas = unwrapped_orbital_angle(time[None, :] - timerefr, peri[:, None])
     # basis functions with the nuisance projection removed, shape (numbperi, numbdata)
     cosi = np.cos(phas)
     sine = np.sin(phas)
     cosi -= cosi @ proj.T
     sine -= sine @ proj.T
-    scc = np.sum(weig * cosi * cosi, 1)
-    sss = np.sum(weig * sine * sine, 1)
-    scs = np.sum(weig * cosi * sine, 1)
-    scr = np.sum(weig * cosi * resi, 1)
-    ssr = np.sum(weig * sine * resi, 1)
+    weighted_cosine = weig * cosi
+    weighted_sine = weig * sine
+    scc = sum_of_products(weighted_cosine, cosi, axis=1)
+    sss = sum_of_products(weighted_sine, sine, axis=1)
+    scs = sum_of_products(weighted_cosine, sine, axis=1)
+    scr = sum_of_products(weighted_cosine, resi, axis=1)
+    ssr = sum_of_products(weighted_sine, resi, axis=1)
     dete = scc * sss - scs**2
     acos = (sss * scr - scs * ssr) / dete
     bsin = (scc * ssr - scs * scr) / dete
@@ -108,7 +135,7 @@ def retr_dictpropelem(time, rvel, stdv, matrdesi, timerefr, minmrvsa, maxmrvsa, 
     of periastron are drawn from the prior. The density is independent of the sampler state.
     Returns PCAT keywords that become attributes of its global object.
     """
-    unitperi = (np.arange(numbperi) + 0.5) / numbperi
+    unitperi = unit_interval_midpoints(numbperi)
     peri = minmperi * (maxmperi / minmperi)**unitperi  # [day]
     dchi, ampl, phas = retr_perdcirc(time, rvel, stdv, matrdesi, peri, timerefr)
     weig = np.maximum(dchi, 0.)**expodchi
@@ -116,7 +143,7 @@ def retr_dictpropelem(time, rvel, stdv, matrdesi, timerefr, minmrvsa, maxmrvsa, 
     lognrvsa = np.log(maxmrvsa / minmrvsa)
     return dict(
         pdfnperipropelem=pdfnperi,
-        cdfnperipropelem=np.cumsum(pdfnperi) / np.sum(pdfnperi),
+        cdfnperipropelem=cumulative_sum_fraction(pdfnperi),
         numbperipropelem=numbperi,
         unitrvsapropelem=np.clip(np.log(np.maximum(ampl, 1e-10) / minmrvsa) / lognrvsa, 0., 1.),
         stdvunitrvsapropelem=stdvlogtrvsa / lognrvsa,
@@ -132,22 +159,20 @@ def retr_dictpropelem(time, rvel, stdv, matrdesi, timerefr, minmrvsa, maxmrvsa, 
 def retr_pdfngausunit(unit, mean, stdv, boolwrap):
     """Normal density on the unit interval, either truncated or wrapped (periodic)."""
     if boolwrap:
-        return sum(np.exp(-0.5 * ((unit + k - mean) / stdv)**2) for k in (-1., 0., 1.)) / (np.sqrt(2. * np.pi) * stdv)
-    norm = scipy.stats.norm.cdf((1. - mean) / stdv) - scipy.stats.norm.cdf(-mean / stdv)
-    return np.exp(-0.5 * ((unit - mean) / stdv)**2) / (np.sqrt(2. * np.pi) * stdv) / norm
+        return sum(gaussian_peak_profile(unit + k, mean, stdv) for k in (-1., 0., 1.)) / (standard_gaussian_integral(use_numpy=True) * stdv)
+    return truncated_unit_normal_density(unit, mean, stdv, sequential_normalization=True)
 
 
 def retr_drawgausunit(mean, stdv, boolwrap):
     """Draw from the truncated or wrapped normal on the unit interval."""
     if boolwrap:
         return np.mod(mean + stdv * np.random.randn(), 1.)
-    return scipy.stats.truncnorm.rvs(-mean / stdv, (1. - mean) / stdv, loc=mean, scale=stdv)
+    return draw_truncated_unit_normal(mean, stdv)
 
 
 def retr_drawpropelem(gdat):
     """Draw unit-cube element parameters (K, P, phase, e, omega) from the data-informed density."""
-    indxperi = np.searchsorted(gdat.cdfnperipropelem, np.random.rand())
-    indxperi = min(indxperi, gdat.numbperipropelem - 1)
+    indxperi = bounded_cdf_index(gdat.cdfnperipropelem, np.random.rand(), gdat.numbperipropelem - 1, as_int=False)
     unit = np.random.rand(5)
     unit[1] = (indxperi + np.random.rand()) / gdat.numbperipropelem
     argp = 2. * np.pi * unit[4]
@@ -184,7 +209,7 @@ def retr_dictpcatrvel(time, rvel, stdvrvel, indxinst, pathbase, strgcnfg, maxmnu
     time, rvel, stdvrvel = time[indxsort], np.asarray(rvel, float)[indxsort], np.asarray(stdvrvel, float)[indxsort]
     indxinst = np.unique(np.asarray(indxinst)[indxsort], return_inverse=True)[1]
     # drop exact duplicate epochs so that bin edges stay strictly increasing
-    boolkeep = np.concatenate(([True], np.diff(time) > 1e-6))
+    boolkeep = adjacent_increase_mask(time, 1e-6, first_if_empty=True)
     time, rvel, stdvrvel, indxinst = time[boolkeep], rvel[boolkeep], stdvrvel[boolkeep], indxinst[boolkeep]
     timerefr = 0.5 * (time[0] + time[-1])  # [day]
     if maxmperi is None:

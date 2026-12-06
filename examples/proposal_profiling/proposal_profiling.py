@@ -13,7 +13,7 @@ from tdpy.verbosity import print
 
 import argparse
 from tdpy.cli import add_plot_arguments
-from datetime import datetime, timezone
+from tdpy.paths import utc_second_timestamp
 import sys
 import time
 from pathlib import Path
@@ -199,7 +199,7 @@ def main():
     EXAMPLE_PATH = arguments.output_root.resolve()
     run_name = arguments.run_name or (
         RUN_NAME if arguments.skip_sampling
-        else f"{RUN_NAME}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+        else f"{RUN_NAME}_{utc_second_timestamp()}"
     )
     time_sampler = None
     if not arguments.skip_sampling:

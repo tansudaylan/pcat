@@ -3,10 +3,19 @@ Likelihood configurations
 
 PCAT separates data likelihoods from transdimensional catalog postprocessing.
 Every transdimensional model produces a catalog at each retained draw. With
-the default ``boolcondcatl=True``, final processing builds a condensed posterior
-catalog by associating recurrent supported spatial elements across those
-sampled catalogs. Associations stay within each population, even when elements
-from different populations overlap spatially. Optional matching to an external reference catalog follows
+the default ``boolcondcatl=True``, the main pipeline attempts to build a
+condensed posterior catalog by associating recurrent supported spatial elements
+across those sampled catalogs. Retained catalogs with zero elements produce an
+empty condensed catalog. Missing posterior samples or compatibility errors can leave
+the condensed product unavailable. When condensation is enabled for a population,
+the saved final state records a failure or missing-sample reason in
+``condcatl_error``, or ``None`` after successful construction. Older saved states
+may not have this attribute. Integer coordinates that cannot be represented
+exactly in double precision are rejected before association. Masked or nonfinite feature
+values used in a condensed summary are rejected, while padding outside
+the active catalog is allowed. Every associated active element must have a
+value for each summarized feature. Associations stay within each population,
+even when elements from different populations overlap spatially. Optional matching to an external reference catalog follows
 this summary. Condensation and either kind of association are posterior
 products, not likelihoods. Set ``boolcondcatl=False`` to skip condensation.
 The current implementation does not spatially condense one-dimensional line,

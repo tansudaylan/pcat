@@ -146,6 +146,219 @@ def test_animation_states_require_snapshots():
         animation_states(SimpleNamespace())
 
 
+def test_roman_lens_frames_preserve_history_and_manifest_selects_run(tmp_path, monkeypatch):
+    import importlib.util
+    import json
+    from pathlib import Path
+    from pcat.plotting import POSTERIOR_ANIMATION_PANELS, _animation_frame_paths
+    from tdpy.serialization import file_sha256
+
+    source = Path(__file__).resolve().parents[1] / 'examples/roman_strong_lens_perturber_catalog/roman_strong_lens_perturber_catalog.py'
+    specification = importlib.util.spec_from_file_location('roman_frame_preservation', source)
+    example = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(example)
+    root = tmp_path / 'roman_strong_lens_perturber_catalog'
+    (root / 'visuals').mkdir(parents=True)
+    legacy = root / 'visuals/roman_wfi_lensed_posterior_swep000000000.png'
+    legacy.write_bytes(b'historical frame')
+    old_run = root / 'pcat_runs/roman_wfi_lens_posterior'
+    old_run.mkdir(parents=True)
+    (old_run / 'state').write_bytes(b'historical state')
+    monkeypatch.setattr(example, '__file__', str(root / 'example.py'))
+    monkeypatch.setattr(example, 'utc_microsecond_timestamp', lambda: '20261129_123456_123456')
+    snapshots = [{'cntrswep': sweep, 'boolburn': sweep == 0,
+                  'paragenrscalfull': np.array([1.0 + sweep, 0.0, 0.0])}
+                 for sweep in (0, 1)]
+    calls = []
+
+    def fake_pipeline(*args, **kwargs):
+        calls.append(args[6])
+        return SimpleNamespace(posterior=SimpleNamespace(listanimstate=snapshots))
+
+    monkeypatch.setattr(example, 'run_lens_image_pipeline', fake_pipeline)
+    monkeypatch.setattr(example, 'render_lens_counts',
+                        lambda config, parameters, *args: np.full((config.number_side, config.number_side), 1000.0 + 100 * parameters[0]))
+    frames = example.render_posterior_lens_frames(smoke=True)
+    manifest = root / 'data/pcat_roman_wfi_lens_frames_20261129_123456_123456.json'
+    record = json.loads(manifest.read_text())
+    assert calls == [root / 'data/pcat_roman_wfi_lens_run_20261129_123456_123456']
+    assert record['native_frame_paths'] == [frame.name for frame in frames]
+    assert all(record['native_frame_sha256'][frame.name] == file_sha256(frame) for frame in frames)
+    assert _animation_frame_paths(POSTERIOR_ANIMATION_PANELS[5], tmp_path) == frames
+    assert legacy.read_bytes() == b'historical frame'
+    assert (old_run / 'state').read_bytes() == b'historical state'
+    with pytest.raises(FileExistsError):
+        example.render_posterior_lens_frames(smoke=True)
+    frames[0].write_bytes(b'tampered')
+    with pytest.raises(RuntimeError, match='differs from its recorded provenance'):
+        _animation_frame_paths(POSTERIOR_ANIMATION_PANELS[5], tmp_path)
+
+
+def test_roman_lens_frames_preserve_competing_writer(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from matplotlib.figure import Figure
+
+    source = Path(__file__).resolve().parents[1] / 'examples/roman_strong_lens_perturber_catalog/roman_strong_lens_perturber_catalog.py'
+    specification = importlib.util.spec_from_file_location('roman_frame_collision', source)
+    example = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(example)
+    monkeypatch.setattr(example, '__file__', str(tmp_path / 'example.py'))
+    monkeypatch.setattr(example, 'utc_microsecond_timestamp', lambda: '20261129_123456_123456')
+    snapshot = {'cntrswep': 0, 'boolburn': True, 'paragenrscalfull': np.array([1.0, 0.0, 0.0])}
+    monkeypatch.setattr(example, 'run_lens_image_pipeline',
+                        lambda *args, **kwargs: SimpleNamespace(posterior=SimpleNamespace(listanimstate=[snapshot, {**snapshot, 'cntrswep': 1}])))
+    monkeypatch.setattr(example, 'render_lens_counts',
+                        lambda config, *args: np.full((config.number_side, config.number_side), 1000.0))
+    output = tmp_path / 'visuals/pcat_roman_wfi_lensed_posterior_20261129_123456_123456_swep000000000.png'
+
+    def competing_save(figure, temporary_path, **kwargs):
+        temporary_path.write_bytes(b'partial render')
+        output.write_bytes(b'other writer')
+
+    monkeypatch.setattr(Figure, 'savefig', competing_save)
+    with pytest.raises(FileExistsError):
+        example.render_posterior_lens_frames(smoke=True)
+    assert output.read_bytes() == b'other writer'
+    assert list(output.parent.iterdir()) == [output]
+    assert not list((tmp_path / 'data').glob('*frames*.json'))
+
+
+def test_unbinned_animation_preserves_previous_frames(tmp_path, monkeypatch):
+    from pcat.demo import load_example_namespace
+
+    example = load_example_namespace('unbinned_gaussian_mixture/unbinned_gaussian_mixture.py')
+    legacy = tmp_path / 'gmix_events_swep000000000.png'
+    legacy.write_bytes(b'legacy frame')
+    old_prefixed = tmp_path / 'pcat_gmix_events_swep000000000.png'
+    old_prefixed.write_bytes(b'previous frame')
+    tags = iter(('20261128_120000_000001', '20261128_120000_000002', '20261128_120000_000002'))
+    example['utc_microsecond_timestamp'] = lambda: next(tags)
+    snapshots = [{'cntrswep': 0, 'boolburn': True,
+                  'paragenrscalfull': np.array([-.5, -.5, .5, .5])}]
+    events = np.array([[0., 0.], [1., 1.]])
+
+    first = example['render_posterior_frames'](events, snapshots, tmp_path)
+    first_bytes = first[0].read_bytes()
+    second = example['render_posterior_frames'](events, snapshots, tmp_path)
+    with pytest.raises(FileExistsError, match='Refusing to overwrite'):
+        example['render_posterior_frames'](events, snapshots, tmp_path)
+
+    assert first != second and first[0].read_bytes() == first_bytes
+    assert first_bytes.startswith(b'\x89PNG') and second[0].read_bytes().startswith(b'\x89PNG')
+    assert legacy.read_bytes() == b'legacy frame'
+    assert old_prefixed.read_bytes() == b'previous frame'
+
+
+def test_unbinned_animation_fixed_limits_contain_events_and_components(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+    from pcat.demo import load_example_namespace
+
+    example = load_example_namespace('unbinned_gaussian_mixture/unbinned_gaussian_mixture.py')
+    events = np.array([[-2.4, 0.], [1., 1.]])
+    snapshots = [
+        {'cntrswep': index, 'boolburn': index == 0, 'paragenrscalfull': np.array(centers)}
+        for index, centers in enumerate(([1.6, 0., 0., -1.6], [0., 0., .5, .5]))
+    ]
+    limits = []
+    savefig = Figure.savefig
+
+    def capture_figure(figure, output, **kwargs):
+        axis = figure.axes[0]
+        limits.append((axis.get_xlim(), axis.get_ylim()))
+        assert axis.get_xlim()[0] < events[:, 0].min()
+        assert axis.get_xlim()[1] > events[:, 0].max()
+        assert axis.get_ylim()[0] < events[:, 1].min()
+        assert axis.get_ylim()[1] > events[:, 1].max()
+        for patch in axis.patches:
+            assert axis.get_xlim()[0] < patch.center[0] - patch.radius
+            assert axis.get_xlim()[1] > patch.center[0] + patch.radius
+            assert axis.get_ylim()[0] < patch.center[1] - patch.radius
+            assert axis.get_ylim()[1] > patch.center[1] + patch.radius
+        savefig(figure, output, **kwargs)
+
+    monkeypatch.setattr(Figure, 'savefig', capture_figure)
+    paths = example['render_posterior_frames'](events, snapshots, tmp_path)
+    assert len(paths) == len(limits) == 2
+    assert limits[0] == limits[1]
+
+
+def test_spot_animation_fixed_limits_include_burn_in_models(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+    from pcat.demo import load_example_namespace
+
+    example = load_example_namespace('variable_number_stellar_spots/variable_number_stellar_spots.py')
+    example['EXAMPLE_PATH'] = tmp_path
+    time = example['TIME_OFFSET_DAYS'] + np.arange(4.)
+    observed = np.array([1000., 1002., 1004., 1006.])
+    models = [np.array([500., 1000., 1500., 1000.]), observed + 1.]
+    snapshots = [
+        {'cntrswep': index, 'boolburn': index == 0, 'numbelem': [1],
+         'cntpmodl': model[:, None, None]}
+        for index, model in enumerate(models)
+    ]
+    limits = []
+    original_savefig = Figure.savefig
+
+    def capture_frame(figure, output, **kwargs):
+        model_axis, residual_axis = figure.axes
+        limits.append((model_axis.get_ylim(), residual_axis.get_ylim()))
+        assert model_axis.get_ylim()[0] <= np.min(observed)
+        assert model_axis.get_ylim()[1] >= np.max(observed)
+        for model in models:
+            assert model_axis.get_ylim()[0] <= np.min(model)
+            assert model_axis.get_ylim()[1] >= np.max(model)
+            assert residual_axis.get_ylim()[0] <= np.min(observed - model)
+            assert residual_axis.get_ylim()[1] >= np.max(observed - model)
+        return original_savefig(figure, output, **kwargs)
+
+    monkeypatch.setattr(Figure, 'savefig', capture_frame)
+    frames = example['render_spot_posterior_frames'](time, observed, SimpleNamespace(listanimstate=snapshots))
+
+    assert len(frames) == len(limits) == 2
+    assert limits[0] == limits[1]
+
+
+def test_rv_animation_limits_contain_models_and_measurement_errors(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+    from pcat.demo import load_example_namespace
+
+    example = load_example_namespace(
+        'variable_number_exoplanets_radial_velocity/variable_number_exoplanets_radial_velocity.py'
+    )
+    example['EXAMPLE_PATH'] = tmp_path
+    example['retr_rvelplan'] = lambda times, catalog, reference: np.full_like(times, catalog[0, 1])
+    snapshots = [
+        {'cntrswep': index, 'boolburn': index == 0, 'numbelem': [1],
+         'dictelem': [{'elin': np.array([3.]), 'flux': np.array([amplitude]),
+                       'ecce': np.zeros(1), 'argp': np.zeros(1), 'phas': np.zeros(1)}]}
+        for index, amplitude in enumerate((50., 1.))
+    ]
+    limits = []
+    savefig = Figure.savefig
+
+    def capture_figure(figure, output, **kwargs):
+        axis = figure.axes[0]
+        limits.append(axis.get_ylim())
+        assert np.min(axis.lines[1].get_ydata()) >= limits[-1][0]
+        assert np.max(axis.lines[1].get_ydata()) <= limits[-1][1]
+        for segment in axis.collections[0].get_segments():
+            assert np.min(segment[:, 1]) >= limits[-1][0]
+            assert np.max(segment[:, 1]) <= limits[-1][1]
+        savefig(figure, output, **kwargs)
+
+    monkeypatch.setattr(Figure, 'savefig', capture_figure)
+    time = example['TIME_START'] + np.arange(4.)
+    radial_velocity = np.full(4, example['OFFSET_INSTRUMENTS'][0])
+    paths = example['render_rv_posterior_frames'](
+        time, radial_velocity, np.ones(4), np.zeros(4, dtype=int), time[0],
+        SimpleNamespace(listanimstate=snapshots),
+    )
+
+    assert len(paths) == len(snapshots)
+    assert limits[0] == limits[1]
+
+
 @pytest.mark.parametrize("profile, parameters", [
     ("singgaus", [0.01]),
     ("singking", [0.01, 2.5]),

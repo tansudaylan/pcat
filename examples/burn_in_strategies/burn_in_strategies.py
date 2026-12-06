@@ -15,6 +15,8 @@ import argparse
 from datetime import datetime
 import json
 from tdpy.cli import add_plot_arguments
+from tdpy.numerics import logmeanexp
+from tdpy.paths import local_second_timestamp
 from pathlib import Path
 import textwrap
 import time
@@ -63,8 +65,7 @@ def benchmark_log_likelihood(gdat, model_name, values):
     if gdat.burn_problem == "bimodal":
         standard_deviation = 0.35
         log_components = -0.5 * ((values[0] - np.array((-2.0, 2.0))) / standard_deviation) ** 2
-        maximum = np.max(log_components)
-        return float(maximum + np.log(np.mean(np.exp(log_components - maximum))))
+        return float(logmeanexp(log_components))
     raise ValueError(f"Unknown benchmark problem {gdat.burn_problem!r}")
 
 
@@ -102,7 +103,7 @@ def run_benchmark(number_sweeps=1200, burn_fraction=0.25):
     """Run all problem/strategy pairs and return samples with performance summaries."""
     burn_count = int(number_sweeps * burn_fraction)
     sample_count = number_sweeps - burn_count
-    run_tag = datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:8]
+    run_tag = local_second_timestamp() + '_' + uuid4().hex[:8]
     run_base = EXAMPLE_PATH / 'data' / f'benchmark_{run_tag}'
     results = {}
     for problem in PROBLEMS:
@@ -192,7 +193,9 @@ def _save_figure(figure, name, typefileplot, run_tag):
     from tdpy.plotting import save_figure as tdpy_save_figure
 
     VISUAL_PATH.mkdir(parents=True, exist_ok=True)
-    path = VISUAL_PATH / f'{name}_{run_tag}.{typefileplot}'
+    from pcat.paths import prefix_visual_filename
+
+    path = prefix_visual_filename(VISUAL_PATH / f'{name}_{run_tag}.{typefileplot}')
     if path.exists():
         plt.close(figure)
         raise FileExistsError(f'Refusing to overwrite benchmark figure {path}')

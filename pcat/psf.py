@@ -2,12 +2,68 @@
 
 import numpy as np
 from copy import deepcopy
+from tdpy.numerics import has_masked_or_complex_values
+from tdpy.statistics import has_nonpositive_adjacent_difference
+
+from tdpy.numerics import rounded_gaussian_fwhm_sigma_ratio
+
+from tdpy.numerics import gaussian_sigma_in_pixels
+
+
+def _gaussian_sigma_approx(fwhm, scale=1.0):
+	"""Convert Gaussian FWHM using 2.355, optionally into units of scale."""
+	return gaussian_sigma_in_pixels(fwhm, scale, fwhm_sigma_ratio=rounded_gaussian_fwhm_sigma_ratio(),
+	                                combine_denominator=True)
 
 
 def _subpixel_cubic_design(x, y):
 	x, y = np.broadcast_arrays(x, y)
 	return np.moveaxis(np.array((np.ones_like(x), x, y, x*x, x*y, y*y,
 	                            x*x*x, x*x*y, x*y*y, y*y*y)), 0, -1)
+
+
+class FieldDependentPSF:
+	"""Interpolate supplied PSF samples by detector position and relative offset.
+
+	The samples have axes (field x, field y, offset x, offset y, energy,
+	quality). Values outside the offset grid are zero; source positions outside
+	the field grid are rejected. No PSF normalization is inferred.
+	"""
+
+	def __init__(self, field_x, field_y, offset_x, offset_y, values):
+		from scipy.interpolate import RegularGridInterpolator
+
+		axes = []
+		for coordinates in (field_x, field_y, offset_x, offset_y):
+			if has_masked_or_complex_values(coordinates):
+				raise ValueError('PSF coordinates must be unmasked real values')
+			axis = np.array(coordinates, dtype=float, copy=True)
+			if axis.ndim != 1 or axis.size < 2 or not np.isfinite(axis).all() or has_nonpositive_adjacent_difference(axis):
+				raise ValueError('PSF coordinates must be strictly increasing finite vectors')
+			axes.append(axis)
+		if has_masked_or_complex_values(values):
+			raise ValueError('PSF values must be unmasked real values')
+		values = np.array(values, dtype=float, copy=True)
+		if (values.ndim != 6 or values.shape[:4] != tuple(axis.size for axis in axes)
+		        or not all(values.shape[4:]) or not np.isfinite(values).all() or np.any(values < 0)):
+			raise ValueError('PSF values must be finite nonnegative samples with matching grid dimensions')
+		self._axes = tuple(axes)
+		self.output_shape = values.shape[4:]
+		self.field_bounds = tuple((axis[0], axis[-1]) for axis in axes[:2])
+		self._interpolator = RegularGridInterpolator(self._axes, values, bounds_error=False, fill_value=0.0)
+
+	def evaluate(self, field_x, field_y, offset_x, offset_y):
+		for value, axis in zip((field_x, field_y), self._axes[:2]):
+			if (has_masked_or_complex_values(value) or np.ndim(value) != 0
+			        or not np.isfinite(value) or value < axis[0] or value > axis[-1]):
+				raise ValueError('Source position must be finite and inside the PSF field grid')
+		if has_masked_or_complex_values(offset_x) or has_masked_or_complex_values(offset_y):
+			raise ValueError('PSF offsets must be unmasked real values')
+		offset_x, offset_y = np.broadcast_arrays(np.asarray(offset_x, dtype=float), np.asarray(offset_y, dtype=float))
+		if offset_x.ndim != 1 or not np.isfinite(offset_x).all() or not np.isfinite(offset_y).all():
+			raise ValueError('PSF offsets must be finite vectors')
+		points = np.column_stack((np.full(offset_x.size, field_x), np.full(offset_x.size, field_y), offset_x, offset_y))
+		return self._interpolator(points).transpose(1, 0, 2)
 
 
 class CubicSubpixelPSF:
@@ -26,7 +82,7 @@ class CubicSubpixelPSF:
 		self._profile = deepcopy(profile)
 		coordinates = []
 		for values in (x_coordinates, y_coordinates):
-			if np.ma.is_masked(values) or np.iscomplexobj(values):
+			if has_masked_or_complex_values(values):
 				raise ValueError('Pixel coordinates must be unmasked real values')
 			values = np.array(values, dtype=float, copy=True)
 			if values.ndim != 1 or not values.size or not np.isfinite(values).all():
@@ -35,7 +91,7 @@ class CubicSubpixelPSF:
 		if coordinates[0].shape != coordinates[1].shape:
 			raise ValueError('Pixel coordinate vectors must have matching shapes')
 		for value in (pixel_size, relative_tolerance):
-			if (np.ma.is_masked(value) or np.iscomplexobj(value)
+			if (has_masked_or_complex_values(value)
 			        or np.ndim(value) != 0 or isinstance(value, (bool, np.bool_))
 			        or not np.isfinite(value) or value <= 0):
 				raise ValueError('Pixel size and relative tolerance must be positive finite scalars')
@@ -64,7 +120,7 @@ class CubicSubpixelPSF:
 				offset_y.ravel()[None, :] - phase_y[:, None],
 			)
 			values = self._profile(distances.ravel())
-			if np.ma.is_masked(values) or np.iscomplexobj(values):
+			if has_masked_or_complex_values(values):
 				raise ValueError('PSF callback must return unmasked real densities')
 			values = np.asarray(values, dtype=float)
 			if values.ndim != 3 or values.shape[1] != distances.size:
@@ -94,8 +150,12 @@ class CubicSubpixelPSF:
 	def __call__(self, distances):
 		return self._profile(distances)
 
+	def _evaluate_direct(self, xpos, ypos, indices):
+		distances = np.hypot(self._coordinates[0][indices] - xpos, self._coordinates[1][indices] - ypos)
+		return self._profile(distances)
+
 	def evaluate(self, xpos, ypos, pixel_indices):
-		if any(np.ma.is_masked(value) or np.iscomplexobj(value)
+		if any(has_masked_or_complex_values(value)
 		       or np.ndim(value) != 0 or not np.isfinite(value) for value in (xpos, ypos)):
 			raise ValueError('Source positions must be finite scalars')
 		indices = np.asarray(pixel_indices)
@@ -104,8 +164,7 @@ class CubicSubpixelPSF:
 		with np.errstate(over='ignore'):
 			positions = (np.array([xpos, ypos]) - self._origins) / self.pixel_size
 		if not np.isfinite(positions).all() or np.any(np.abs(positions) > np.iinfo(np.intp).max / 4):
-			distances = np.hypot(self._coordinates[0][indices] - xpos, self._coordinates[1][indices] - ypos)
-			return self._profile(distances)
+			return self._evaluate_direct(xpos, ypos, indices)
 		anchors = np.rint(positions).astype(int)
 		phases = positions - anchors
 		x_index = self._pixel_indices[0][indices] - anchors[0] + self._spans[0]
@@ -120,8 +179,7 @@ class CubicSubpixelPSF:
 		inside &= np.isfinite(result).all(axis=(0, 2)) & (result >= 0).all(axis=(0, 2))
 		if not np.all(inside):
 			selected = indices[~inside]
-			distances = np.hypot(self._coordinates[0][selected] - xpos, self._coordinates[1][selected] - ypos)
-			result[:, ~inside, :] = self._profile(distances)
+			result[:, ~inside, :] = self._evaluate_direct(xpos, ypos, selected)
 		return result
 
 

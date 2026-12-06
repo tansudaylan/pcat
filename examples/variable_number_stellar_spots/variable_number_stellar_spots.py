@@ -4,16 +4,22 @@
 from tdpy.verbosity import print
 
 import argparse
+import json
 from pathlib import Path
-import shutil
 
 import matplotlib.pyplot as plt
 import numpy as np
+from tdpy.grids import unit_interval_midpoints
+from tdpy.numerics import arithmetic_midpoint
+from tdpy.paths import utc_microsecond_timestamp
+from tdpy.serialization import file_sha256
 
 from pcat import sampling
 from pcat.demo import write_time_series_fits
+from pcat.main import retr_pathrun
+from pcat.paths import prefix_visual_filename
 from pcat.plotting import animation_phase_labels, animation_states
-from pcat.time_series import evaluate_rotating_spot_profile, retr_dictpropelemtmpl
+from pcat.time_series import evaluate_rotating_spot_profile, template_birth_proposal_from_counts
 
 
 EXAMPLE_PATH = Path(__file__).resolve().parent
@@ -44,7 +50,7 @@ def simulate_light_curve(seed=12):
     random = np.random.default_rng(seed)
     numb_bins = int(round(DURATION_DAYS / CADENCE_DAYS))
     edges = TIME_OFFSET_DAYS + np.arange(numb_bins + 1) * CADENCE_DAYS
-    time_days = 0.5 * (edges[1:] + edges[:-1])
+    time_days = arithmetic_midpoint(edges[1:], edges[:-1])
     spot_model = evaluate_rotating_spot_profile(
         time_days,
         INJECTED_SPOTS["depth_counts"],
@@ -62,25 +68,25 @@ def build_birth_proposal(time_days, observed_counts):
     """Return a matched-filter spot birth density on PCAT's log-uniform epoch grid."""
 
     minimum, maximum = LIMITS["elin"]  # [day]
-    unit = (np.arange(400) + 0.5) / 400
+    unit = unit_interval_midpoints(400)
     epochs = minimum * (maximum / minimum) ** unit  # [day]
     templates = evaluate_rotating_spot_profile(
         time_days, np.ones_like(epochs), epochs, np.full(epochs.size, 0.18),
         period_days=ROTATION_PERIOD_DAYS, reference_time_days=TIME_OFFSET_DAYS,
     ).T
-    return retr_dictpropelemtmpl(
-        observed_counts - BASELINE_COUNTS, np.maximum(observed_counts, 1.0), templates,
+    return template_birth_proposal_from_counts(
+        observed_counts, BASELINE_COUNTS, templates,
         *LIMITS["flux"], index_position=1, index_flux=0, number_parameters=3,
     )
 
 
-def run_pcat(edges, baseline_template, number_sweeps, proposal):
+def run_pcat(edges, baseline_template, number_sweeps, proposal, *, run_path=None):
     """Fit a zero-to-five-spot catalog with a shared known rotation period."""
 
-    cached_output = EXAMPLE_PATH / "data" / "outp" / RUN_NAME
-    if cached_output.exists():
-        print(f"Removing cached spot-chain output {cached_output}...")
-        shutil.rmtree(cached_output)
+    run_path = Path(retr_pathrun(EXAMPLE_PATH if run_path is None else run_path, RUN_NAME))
+    cached_output = run_path / "data" / "outp" / RUN_NAME
+    if cached_output.exists() or cached_output.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite spot-chain output: {cached_output}")
     return sampling.sample(
         typeexpr="fire",
         typedata="inpt",
@@ -128,19 +134,18 @@ def run_pcat(edges, baseline_template, number_sweeps, proposal):
         makeanim=True,
         booldiag=False,
         typeverb=0,
-        pathbase=str(EXAMPLE_PATH),
+        pathbase=str(run_path),
         strgcnfg=RUN_NAME,
     )
 
 
-def read_posterior():
+def read_posterior(run_path=None):
     """Load the final PCAT chain state from this example's run directory."""
 
     from pcat.main import readfile
 
-    path = (
-        EXAMPLE_PATH / "data" / "outp" / RUN_NAME / "gdatfinlpost"
-    )
+    run_path = Path(retr_pathrun(EXAMPLE_PATH if run_path is None else run_path, RUN_NAME))
+    path = run_path / "data" / "outp" / RUN_NAME / "gdatfinlpost"
     return readfile(str(path))
 
 
@@ -150,23 +155,22 @@ def render_spot_posterior_frames(time_days, observed_counts, posterior):
     snapshots = animation_states(posterior, require_nonzero_catalog=True)
     models = np.array([np.asarray(snapshot["cntpmodl"], dtype=float)[:, 0, 0] for snapshot in snapshots])
     hours = (time_days - TIME_OFFSET_DAYS) * 24.0  # [hour]
-    # data-based limits remove unused space; early burn-in models may leave the axes
     span = float(np.ptp(observed_counts))
-    limits = (float(observed_counts.min()) - 0.08 * span, float(observed_counts.max()) + 0.25 * span)
-    posterior_models = models[[not snapshot["boolburn"] for snapshot in snapshots]]
+    limits = (float(min(observed_counts.min(), models.min())) - 0.08 * span,
+              float(max(observed_counts.max(), models.max())) + 0.25 * span)
     residual_limit = max(5.0 * np.sqrt(np.median(observed_counts)),
-                         1.3 * float(np.max(np.abs(observed_counts - posterior_models))))
+                         1.3 * float(np.max(np.abs(observed_counts - models))))
     output_directory = EXAMPLE_PATH / "visuals"
+    tag = utc_microsecond_timestamp()
+    output_paths = [prefix_visual_filename(output_directory / f"stellar_spot_photometry_{tag}_swep{snapshot['cntrswep']:09d}.png")
+                    for snapshot in snapshots]
+    manifest = EXAMPLE_PATH / "data" / f"stellar_spot_frames_{tag}.json"
+    if len(set(output_paths)) != len(output_paths) or any(path.exists() or path.is_symlink() for path in [*output_paths, manifest]):
+        raise FileExistsError("Refusing to overwrite spot animation frames or manifest")
     output_directory.mkdir(parents=True, exist_ok=True)
-    for old_frame in output_directory.glob("stellar_spot_photometry_swep*.png"):
-        print(f"Removing previous spot frame {old_frame}...")
-        old_frame.unlink()
-
-    output_paths = []
     phase_labels = animation_phase_labels(snapshots)
     count_width = len(str(max(int(np.ravel(snapshot["numbelem"])[0]) for snapshot in snapshots)))
-    for snapshot, model, phase_label in zip(snapshots, models, phase_labels):
-        frame_index = snapshot["cntrswep"]
+    for snapshot, model, phase_label, path in zip(snapshots, models, phase_labels, output_paths):
         spot_count = int(np.ravel(snapshot["numbelem"])[0])
         figure, axes = plt.subplots(
             2, 1, figsize=(7.0, 4.5), sharex=True,
@@ -189,23 +193,30 @@ def render_spot_posterior_frames(time_days, observed_counts, posterior):
         for axis in axes:
             axis.grid(False)
         figure.subplots_adjust(hspace=0.06)
-        path = output_directory / f"stellar_spot_photometry_swep{frame_index:09d}.png"
         print(f"Writing to {path}...")
         figure.savefig(path, dpi=180, bbox_inches="tight")
         plt.close(figure)
-        output_paths.append(path)
+    record = {"native_frame_paths": [path.name for path in output_paths],
+              "native_frame_sha256": {path.name: file_sha256(path) for path in output_paths}}
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Writing to {manifest}...")
+    with manifest.open("x", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=2)
+        stream.write("\n")
     return output_paths
 
 
 def run_example(number_sweeps=100000, seed=12):
     """Simulate rotating dark spots and fit a variable-size spot catalog."""
 
+    run_path = EXAMPLE_PATH / "data" / "spot_runs" / utc_microsecond_timestamp() / RUN_NAME
+    run_path.mkdir(parents=True, exist_ok=False)
     edges, time_days, observed_counts, _ = simulate_light_curve(seed)
-    template = write_time_series_fits(PATH_INPT, edges, observed_counts, BASELINE_COUNTS)
-    run_pcat(edges, template, number_sweeps, build_birth_proposal(time_days, observed_counts))
-    posterior = read_posterior()
+    template = write_time_series_fits(run_path / "data" / "inpt", edges, observed_counts, BASELINE_COUNTS)
+    run_pcat(edges, template, number_sweeps, build_birth_proposal(time_days, observed_counts), run_path=run_path)
+    posterior = read_posterior(run_path)
     frames = render_spot_posterior_frames(time_days, observed_counts, posterior)
-    return {"frames": frames, "posterior": posterior}
+    return {"frames": frames, "posterior": posterior, "run_path": run_path}
 
 
 def main():

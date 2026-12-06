@@ -2,13 +2,15 @@
 """Configure PCAT detection of simulated spectral sources with Voigt profiles."""
 
 import argparse
-import shutil
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 
 from pcat import sampling
 from pcat.spectral import LINE_PROFILE_PARAMETERS, gaussian_lsf_kernel, spectral_profile_parameters
+from tdpy.angles import arcseconds_to_radians
 from tdpy.verbosity import print
 
 SPECTRAL_EXAMPLE_PROFILES = tuple(profile for profile in LINE_PROFILE_PARAMETERS if profile != "edis")
@@ -19,7 +21,6 @@ def build_configurations(spectral_profile="voig", lsftype="none",
     """Return simulated spectral configurations for a selected line and LSF profile."""
     if spectral_profile == "edis" and edisintp is None:
         raise ValueError("The 'edis' profile requires an instrument response callable via edisintp")
-    angular_conversion = 3600.0 * 180.0 / np.pi  # [arcsec rad^-1]
     parameter_scales = {
         "flux": 5.0e-4, "elin": 5.0e-4, "sigm": 2.0e-3, "gamm": 2.0e-3,
         "frac": 2.0e-2, "skew": 2.0e-2,
@@ -38,7 +39,7 @@ def build_configurations(spectral_profile="voig", lsftype="none",
         "spatdisttype": ["line"],
         "typeelem": ["lghtlinevoig"],
         "boolmakeplotinit": True,
-        "maxmgangdata": 100.0 / angular_conversion,  # [rad]
+        "maxmgangdata": arcseconds_to_radians(100.0),  # [rad]
         "numbsidecart": 1,
         "anlytype": "spec",
         "numbelempop0reg0": 20,
@@ -83,15 +84,19 @@ def build_configurations(spectral_profile="voig", lsftype="none",
 
 def run_voigt_profile_detection(configuration="nomi", smoke=False, spectral_profile="voig",
                                 lsftype="none", lsfresolvingpower=3000.0,
-                                lsfkernel_sigma=1.0, edisintp=None):
+                                lsfkernel_sigma=1.0, edisintp=None, *, run_name=None):
     """Run a simulated line-catalog fit with the selected profile and instrument LSF."""
     common, variations, _ = build_configurations(
         spectral_profile, lsftype, lsfresolvingpower, lsfkernel_sigma, edisintp,
     )
     common.update(variations[configuration])
-    run_name = f"voigt_{configuration}"
+    run_prefix = f"voigt_{configuration}"
     if spectral_profile != "voig" or lsftype != "none":
-        run_name += f"_{spectral_profile}_{lsftype}"
+        run_prefix += f"_{spectral_profile}_{lsftype}"
+    if run_name is None:
+        run_name = f"{run_prefix}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
+    if not isinstance(run_name, str) or Path(run_name).name != run_name or run_name in ('', '.', '..'):
+        raise ValueError('run_name must be a nonempty directory name')
     common.update(
         strgcnfg=run_name,
         pathbase=str(Path(__file__).parent),
@@ -115,14 +120,41 @@ def run_voigt_profile_detection(configuration="nomi", smoke=False, spectral_prof
             typeverb=0,
         )
     run_root = Path(__file__).parent / "pcat_runs" / common["strgcnfg"]
-    cached_state = run_root / "data" / "outp" / common["strgcnfg"]
-    if cached_state.exists():
-        print(f"Removing cached PCAT state {cached_state}...")
-        shutil.rmtree(cached_state)
-    for old_frame in (run_root / "visuals" / "post" / "fram").glob("*_swep*.png"):
-        print(f"Removing previous frame {old_frame}...")
-        old_frame.unlink()
+    run_root.mkdir(parents=True, exist_ok=False)
+    print(f"Writing to {run_root}...")
     return sampling.sample(**common)
+
+
+def run_background_only_spectrum(output_directory, *, seed=0):
+    """Fit a reproducible synthetic null spectrum; do not call concurrently in threads."""
+    from pcat.main import readfile, retr_pathrun
+
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or not 0 <= seed < 2**32:
+        raise ValueError('seed must be an integer in the NumPy seed range')
+    output_directory = Path(output_directory)
+    output_directory.mkdir(parents=True, exist_ok=False)
+    model = {"typeelem": ["lghtlinevoig"], "spectype": ["voig"],
+             "sbrtbacknorm": [np.full((16, 1, 1), 1000.)], "listnamediff": ["back0000"]}
+    fitted_model = {"typeelem": ["lghtlinevoig"], "spectype": ["voig"],
+                    "sbrtbacknorm": [np.full((16, 1, 1), 1000.)], "listnamediff": ["back0000"]}
+    random_state = np.random.get_state()
+    try:
+        np.random.seed(int(seed))
+        sampling.sample(
+            typeexpr="fire", spectype=["voig"], strgexpo=1.0e5, spatdisttype=["line"],
+            typeelem=["lghtlinevoig"], maxmgangdata=arcseconds_to_radians(100.0), numbsidecart=1,
+            binsenerfull=np.linspace(1.8e5, 1.82e5, 17),
+            anlytype="spec", probtran=0.7, probspmr=0.0, typeseed=int(seed), inittype="refr",
+            truenumbelempop0=0, fittminmnumbelempop0=0, fittmaxmnumbelempop0=3,
+            dicttrue=model, dictfitt=fitted_model,
+            condcatl_coordinate_names=("elin",), condcatl_distance_maximum=0.1,
+            numbswep=1000, numbburn=300, numbsamp=400, boolmakeplot=False, boolmakeplotinit=False,
+            makeanim=False, booldiag=False, typeverb=0, pathbase=str(output_directory), strgcnfg="null_spectral_lines",
+        )
+    finally:
+        np.random.set_state(random_state)
+    return readfile(str(Path(retr_pathrun(str(output_directory), "null_spectral_lines")) / "data" / "outp"
+                        / "null_spectral_lines" / "gdatfinlpost"))
 
 
 def main():
@@ -133,6 +165,7 @@ def main():
     parser.add_argument("--lsftype", choices=("none", "gaus", "tabu"), default="none")
     parser.add_argument("--lsf-resolving-power", type=float, default=3000.0)
     parser.add_argument("--lsf-kernel-sigma", type=float, default=1.0)
+    parser.add_argument("--run-name", help="Use a new, previously unused run directory name.")
     parser.add_argument(
         "--smoke", action="store_true", help="Run a short visualization smoke test."
     )
@@ -144,6 +177,7 @@ def main():
         lsftype=arguments.lsftype,
         lsfresolvingpower=arguments.lsf_resolving_power,
         lsfkernel_sigma=arguments.lsf_kernel_sigma,
+        run_name=arguments.run_name,
     )
 
 

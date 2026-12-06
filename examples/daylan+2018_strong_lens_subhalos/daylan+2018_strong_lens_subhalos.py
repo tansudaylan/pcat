@@ -6,10 +6,11 @@ from __future__ import annotations
 from tdpy.verbosity import print
 
 import argparse
+from datetime import datetime, timezone
 from tdpy.cli import add_plot_arguments, add_smoke_argument
-import shutil
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -52,9 +53,16 @@ def run_reproduction(one_subhalo: bool = False, smoke: bool = False,
 
     configuration = build_configuration(one_subhalo, smoke, typefileplot)
     output_root = OUTPUT_ROOT / str(configuration["strgcnfg"])
-    if fresh and output_root.exists():
-        print(f"Removing cached output {output_root}...")
-        shutil.rmtree(output_root)
+    if fresh and (output_root.exists() or output_root.is_symlink()):
+        if output_root.is_symlink() or not output_root.is_dir():
+            raise ValueError(f"Existing output must be a directory: {output_root}")
+        history = OUTPUT_ROOT / "data" / "run_history"
+        archive = history / f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid4().hex}"
+        archive.mkdir(parents=True, exist_ok=False)
+        destination = archive / output_root.name
+        print(f"Reading from {output_root}...")
+        print(f"Writing to {destination}...")
+        output_root.rename(destination)
     covariance_dir = output_root / "visuals/post/finl/varbscal/cova"
     print(f"Writing to {covariance_dir}...")
     covariance_dir.mkdir(parents=True, exist_ok=True)
@@ -67,7 +75,7 @@ def run_reproduction(one_subhalo: bool = False, smoke: bool = False,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_smoke_argument(parser, help="Run a short pipeline check.")
-    parser.add_argument("--fresh", action="store_true", help="Remove cached output first.")
+    parser.add_argument("--fresh", action="store_true", help="Archive the previous output before a fresh run.")
     parser.add_argument("--one-subhalo", action="store_true", help="Fit one subhalo instead of a variable catalog.")
     add_plot_arguments(parser)
     arguments = parser.parse_args()

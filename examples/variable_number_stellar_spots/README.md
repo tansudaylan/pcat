@@ -13,4 +13,6 @@ python examples/variable_number_stellar_spots/variable_number_stellar_spots.py -
 ```
 
 The simulated data are illustrative and are not observations of a specific
-star.
+star. New frame sequences retain older frames and record their filenames and
+hashes; the notebook displays the last frame in the latest recorded sequence.
+Running the sampler replaces this example's cached chain output.

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from pcat.paths import prefix_visual_filename
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -16,10 +17,11 @@ OUTPUT_ROOT = Path(__file__).resolve().parents[1] / RUN_NAME
 
 
 def plot_most_likely_vs_condensed(state, output_path: Path) -> dict[str, object]:
-    """Plot the highest-log-posterior retained catalog beside its condensed summary.
+    """Plot the highest-likelihood retained catalog beside its condensed summary.
 
     Association frequencies must be unmasked, real, finite fractions in [0, 1].
-    Masked and nonfinite log scores are excluded from selection. Complex scores
+    Older states without likelihoods use the highest posterior instead. Masked
+    and nonfinite log scores are excluded from selection. Complex scores
     are rejected, and at least one available finite score is required.
     Plotted positions must be unmasked, real, and finite. Condensed medians are
     checked independently of uncertainty bounds that this figure does not show.
@@ -27,19 +29,23 @@ def plot_most_likely_vs_condensed(state, output_path: Path) -> dict[str, object]
     """
     import matplotlib.pyplot as plt
     import numpy as np
+    from tdpy.numerics import has_masked_or_complex_values
 
-    if np.iscomplexobj(state.listpostlpostotl):
-        raise ValueError("Posterior log probabilities must be real")
-    log_posterior = np.ma.asarray(state.listpostlpostotl, dtype=float).reshape(-1)
+    has_likelihood = hasattr(state, 'listpostlliktotl')
+    scores = state.listpostlliktotl if has_likelihood else state.listpostlpostotl
+    metric = 'likelihood' if has_likelihood else 'posterior'
+    if np.iscomplexobj(scores):
+        raise ValueError("Log probabilities must be real")
+    log_scores = np.ma.asarray(scores, dtype=float).reshape(-1)
     catalog_samples = state.listpostdictelem
-    if not catalog_samples or log_posterior.size != len(catalog_samples):
-        raise ValueError("Posterior log probabilities must match the retained catalogs")
+    if not catalog_samples or log_scores.size != len(catalog_samples):
+        raise ValueError("Log probabilities must match the retained catalogs")
     finite_samples = np.flatnonzero(
-        ~np.ma.getmaskarray(log_posterior) & np.isfinite(np.ma.getdata(log_posterior))
+        ~np.ma.getmaskarray(log_scores) & np.isfinite(np.ma.getdata(log_scores))
     )
     if not finite_samples.size:
-        raise ValueError("At least one retained catalog must have a finite log posterior")
-    best_index = int(finite_samples[np.argmax(log_posterior[finite_samples])])
+        raise ValueError("At least one retained catalog must have a finite log score")
+    best_index = int(finite_samples[np.argmax(log_scores[finite_samples])])
     best_catalog = catalog_samples[best_index][0]
 
     if "poststkscond" not in state.dictglob:
@@ -56,13 +62,13 @@ def plot_most_likely_vs_condensed(state, output_path: Path) -> dict[str, object]
         condensed_coordinates.append(coordinates)
     plotted_coordinates = [best_catalog["xpos"], best_catalog["ypos"]]
     plotted_coordinates.extend(value for pair in condensed_coordinates for value in pair)
-    if any(np.ma.is_masked(value) or np.iscomplexobj(value) for value in plotted_coordinates):
+    if any(has_masked_or_complex_values(value) for value in plotted_coordinates):
         raise ValueError("Catalog positions must contain unmasked real coordinates")
     best_positions = np.column_stack((best_catalog["xpos"], best_catalog["ypos"])).astype(float)
     condensed_positions = np.asarray(condensed_coordinates, dtype=float).reshape(-1, 2)
     if not np.isfinite(best_positions).all() or not np.isfinite(condensed_positions).all():
         raise ValueError("Catalog positions must be finite")
-    if np.ma.is_masked(state.prvl) or np.iscomplexobj(state.prvl):
+    if has_masked_or_complex_values(state.prvl):
         raise ValueError("Condensed-catalog frequencies must contain unmasked real values")
     frequencies = np.asarray(state.prvl, dtype=float).reshape(-1)
     if (frequencies.shape != (len(summaries),) or not np.isfinite(frequencies).all()
@@ -79,7 +85,7 @@ def plot_most_likely_vs_condensed(state, output_path: Path) -> dict[str, object]
     figure, axes = plt.subplots(1, 2, figsize=(9.0, 4.2), facecolor="white")
     axes[0].scatter(best_positions[:, 0], best_positions[:, 1], s=70,
                     color="#A51417", edgecolors="white", linewidths=0.7)
-    axes[0].set_title(f"Most-likely catalog (sample {best_index + 1})")
+    axes[0].set_title(f"Highest-{metric} catalog (sample {best_index + 1})")
     points = axes[1].scatter(
         condensed_positions[:, 0], condensed_positions[:, 1],
         s=40 + 120 * frequencies, c=frequencies, cmap="viridis", vmin=0.0, vmax=1.0,
@@ -100,12 +106,14 @@ def plot_most_likely_vs_condensed(state, output_path: Path) -> dict[str, object]
     figure.tight_layout()
 
     output_path = Path(output_path)
+    output_path = prefix_visual_filename(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {output_path}...")
     figure.savefig(output_path, dpi=300, bbox_inches="tight")
     plt.close(figure)
     return {
         "best_sample_index": best_index,
+        "best_sample_metric": metric,
         "best_positions": best_positions,
         "condensed_positions": condensed_positions,
         "association_frequencies": frequencies,

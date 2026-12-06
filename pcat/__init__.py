@@ -10,12 +10,9 @@ warnings.filterwarnings(
 	category=SyntaxWarning,
 )
 
-if not hasattr(tdpy, 'retr_labltotlsing') and hasattr(tdpy, 'retr_labltotl'):
-	tdpy.retr_labltotlsing = tdpy.retr_labltotl
-
 from .main import *
-from .fixed import sample_fixed, sample_fixed_chains, sample_allesfitter_pcat, sample_posterior
-from .associate import associate_catalogs
+from .fixed import continue_fixed_chains, sample_fixed, sample_fixed_chains, sample_allesfitter_pcat, sample_posterior
+from .associate import associate_catalogs, associate_posterior_reference_catalogs, associate_reference_catalogs
 from .diagnostics import binomial_wilson_interval, estimate_kl_divergence, posterior_convergence
 from .image import forward_model_image, make_gaussian_scene
 from .neural_proposals import NeuralElementProposal

@@ -5,6 +5,9 @@ from __future__ import annotations
 import numpy as np
 from tdpy.numerics import gaussian_sigma_from_fwhm
 from tdpy.spectral import evaluate_line_profile
+from tdpy.statistics import median_spacing, normalize_by_sum
+
+from .proposals import gaussian_peak_profile
 
 
 LINE_PROFILE_PARAMETERS = {
@@ -37,8 +40,8 @@ def gaussian_lsf_kernel(sigma_samples: float, truncate: float = 4.0) -> np.ndarr
         raise ValueError("truncate must be finite and positive")
     radius = max(1, int(np.ceil(truncate * sigma_samples)))
     offsets = np.arange(-radius, radius + 1, dtype=float)
-    kernel = np.exp(-0.5 * (offsets / sigma_samples) ** 2)
-    return kernel / np.sum(kernel)
+    kernel = gaussian_peak_profile(offsets, 0.0, sigma_samples)
+    return normalize_by_sum(kernel)
 
 
 def apply_line_spread_function(spectrum, kernel) -> np.ndarray:
@@ -49,7 +52,7 @@ def apply_line_spread_function(spectrum, kernel) -> np.ndarray:
         raise ValueError("spectrum must be a finite one- or two-dimensional array")
     if kernel.size < 1 or kernel.size % 2 == 0 or not np.isfinite(kernel).all() or np.any(kernel < 0.0) or np.sum(kernel) <= 0.0:
         raise ValueError("kernel must have finite nonnegative normalization and odd length")
-    kernel = kernel / np.sum(kernel)
+    kernel = normalize_by_sum(kernel)
     values = spectrum[:, None] if spectrum.ndim == 1 else spectrum
     convolved = np.empty_like(values)
     for index in range(values.shape[1]):
@@ -70,8 +73,8 @@ def apply_gaussian_resolving_power(axis, spectrum, centers, resolving_power: flo
     centers = np.atleast_1d(np.asarray(centers, dtype=float))
     if axis.size < 2 or values.ndim != 2 or values.shape != (axis.size, centers.size):
         raise ValueError("spectrum must have one row per axis sample and one column per center")
-    spacing = np.median(np.diff(axis))
-    if not np.allclose(np.diff(axis), spacing, rtol=1e-3, atol=0.0) or spacing <= 0.0:
+    differences, spacing = median_spacing(axis, return_differences=True)
+    if not np.allclose(differences, spacing, rtol=1e-3, atol=0.0) or spacing <= 0.0:
         raise ValueError("constant-resolving-power convolution requires a uniformly increasing axis")
     if not np.isfinite(resolving_power) or resolving_power <= 0.0:
         raise ValueError("resolving_power must be finite and positive")

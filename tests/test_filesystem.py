@@ -77,12 +77,28 @@ def test_remove_empty_directories_preserves_populated_branches(tmp_path):
     assert (populated / 'posterior.pdf').is_file()
 
 
-def test_state_round_trip_preserves_descriptive_string_arrays(tmp_path):
+def test_state_round_trip_preserves_descriptive_string_arrays(tmp_path, monkeypatch):
+    import pickle
+    from unittest.mock import Mock
+    import pcat.main as main
+    from tdpy.serialization import dump_pickle
+
+    assert main.dump_pickle is dump_pickle
+    shared = Mock(wraps=dump_pickle)
+    monkeypatch.setattr(main, 'dump_pickle', shared)
     state = tdpy.gdatstrt()
     state.nameproptype = np.array(['within_model', 'birth', 'death'])
+    state.numeric = np.array([1., 2., 3.])
     path = str(tmp_path / 'state')
 
     writfile(state, path)
     restored = readfile(path)
 
     np.testing.assert_array_equal(restored.nameproptype, state.nameproptype)
+    np.testing.assert_array_equal(restored.numeric, state.numeric)
+    shared.assert_called_once()
+    assert shared.call_args.kwargs == {'protocol': pickle.HIGHEST_PROTOCOL}
+    assert shared.call_args.args[1].closed
+    assert shared.call_args.args[1].name == path + '.p'
+    with open(path + '.p', 'rb') as stream:
+        assert stream.read() == pickle.dumps(shared.call_args.args[0], protocol=pickle.HIGHEST_PROTOCOL)

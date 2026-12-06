@@ -65,7 +65,8 @@ catalog of one chain, so births, deaths, splits, and merges appear as tracks.
    :width: 100%
 
 :func:`pcat.plotting.plot_condensed_catalog_trace` follows associated source
-positions across retained samples, with flux shown by marker color.
+positions and fluxes across retained samples for each chain. The earlier
+rendering below shows flux by marker color.
 
 .. image:: _static/gallery/condensed_catalog_trace.png
    :alt: Condensed source positions over sample index colored by flux
@@ -162,9 +163,9 @@ shared stretch, here lensed arcs from six posterior draws.
    :width: 50%
 
 :func:`pcat.plotting.make_posterior_animation_collage` combines posterior
-frames from several examples. ``examples/run_all_examples.py`` writes the
-collage shown on the :doc:`index` page.
+frames from several examples. ``examples/run_all_examples.py`` writes a new
+timestamped collage.
 
-.. image:: ../examples/pcat_posterior_samples.gif
+.. image:: ../examples/pcat_posterior_samples_20261130_030916.gif
    :alt: Collage of posterior frames from several examples
    :width: 100%

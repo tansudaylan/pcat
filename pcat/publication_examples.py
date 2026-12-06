@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .demo import run_pipeline_demo
+from .proposals import gaussian_peak_profile
 
 
 def run_optical_catalog_example(
@@ -37,7 +38,7 @@ def _diffuse_template(number_side: int, band_count: int = 3) -> np.ndarray:
     coordinate = np.linspace(-1.0, 1.0, number_side)
     xpos, ypos = np.meshgrid(coordinate, coordinate, indexing="ij")
     structure = 1.0 + 0.35 * np.sin(2.0 * np.pi * xpos) * np.cos(np.pi * ypos)
-    structure += 0.2 * np.exp(-0.5 * ((ypos - 0.3 * xpos) / 0.18) ** 2)
+    structure += 0.2 * gaussian_peak_profile(ypos, 0.3 * xpos, 0.18)
     structure /= structure.mean()
     colors = np.array([1.0, 0.8, 0.6])[:band_count, None, None]
     template = (colors * structure[None, :, :]).reshape(band_count, number_side**2, 1)

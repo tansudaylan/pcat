@@ -2,8 +2,11 @@
 
 from tdpy.verbosity import print
 
-from datetime import datetime, timezone
 from pathlib import Path
+import json
+from tdpy.paths import utc_microsecond_timestamp
+from tdpy.serialization import file_sha256
+from tdpy.time_units import minutes_per_day
 
 import matplotlib
 matplotlib.use("Agg")
@@ -12,12 +15,13 @@ import numpy as np
 
 from pcat.fixed import sample_fixed_chains
 from pcat.demo import run_example_cli
+from pcat.paths import prefix_visual_filename
 from pcat.plotting import animation_phase_labels, animation_states
 from pcat.time_series import make_transit_time_likelihood
 
 
 ROOT = Path(__file__).resolve().parent
-MINUTES_PER_DAY = 1440.0  # [minute day^-1]
+MINUTES_PER_DAY = minutes_per_day()  # [minute day^-1]
 TT_VARIATION_PERIOD = 12.0  # [transit epochs]
 TRUE_EPOCH = 0.2  # [day]
 TRUE_PERIOD = 3.0  # [day]
@@ -54,13 +58,15 @@ timing_likelihood = make_transit_time_likelihood(predict_transit_times)
 
 def render_ttv_posterior_frames(data, snapshots, run_tag):
     """Plot the measured-minus-linear timing series and PCAT models from the prior draw onward."""
+    from ephesos.models import evaluate_linear_transit_times
+
     transit_epoch, observed_times, errors = data
-    linear = TRUE_EPOCH + TRUE_PERIOD * transit_epoch  # [day]
+    linear = evaluate_linear_transit_times(transit_epoch, TRUE_EPOCH, TRUE_PERIOD, preserve_input=True)  # [day]
     measured_minutes = (observed_times - linear) * MINUTES_PER_DAY  # [minute]
     curves = [(predict_transit_times(snapshot["paragenrscalfull"][:4], transit_epoch) - linear) * MINUTES_PER_DAY
               for snapshot in snapshots]
-    # data-based limits keep the axis fixed even when early burn-in models lie far off
-    maximum_minutes = 1.6 * np.max(np.abs(measured_minutes) + errors * MINUTES_PER_DAY)  # [minute]
+    maximum_minutes = 1.6 * max(np.max(np.abs(measured_minutes) + errors * MINUTES_PER_DAY),
+                                np.max(np.abs(curves)))  # [minute]
     output = ROOT / "visuals"
     output.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -76,6 +82,7 @@ def render_ttv_posterior_frames(data, snapshots, run_tag):
         axis.grid(False)
         axis.legend(loc="upper right", framealpha=1, facecolor="white")
         path = output / f"ttv_posterior_{run_tag}_swep{snapshot['cntrswep']:09d}.png"
+        path = prefix_visual_filename(path)
         print(f"Writing to {path}...")
         figure.savefig(path, dpi=200, bbox_inches="tight", facecolor="white")
         plt.close(figure)
@@ -85,7 +92,10 @@ def render_ttv_posterior_frames(data, snapshots, run_tag):
 
 def run_example(smoke: bool = False):
     """Fit simulated transit times with PCAT and return evolving model figures."""
-    run_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    run_tag = utc_microsecond_timestamp()
+    manifest_path = ROOT / "data" / f"ttv_posterior_frames_{run_tag}.json"
+    if manifest_path.exists() or manifest_path.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite TTV frame manifest: {manifest_path}")
     data = simulate_transits()
     sample_count, burn_count = (200, 100) if smoke else (2000, 1000)
     chain, _, state = sample_fixed_chains(
@@ -104,11 +114,28 @@ def run_example(smoke: bool = False):
     print(f"Writing to {posterior_path}...")
     np.savez_compressed(posterior_path, transit_epoch=data[0], observed_times=data[1],
                         timing_errors=data[2], chain=chain)
-    return data, chain, render_ttv_posterior_frames(
+    paths = render_ttv_posterior_frames(
         data,
         animation_states(state),
         run_tag,
     )
+    if paths:
+        from PIL import Image
+        animation_path = prefix_visual_filename(ROOT / "visuals" / f"ttv_posterior_{run_tag}.gif")
+        images = []
+        for path in paths:
+            with Image.open(path) as image:
+                images.append(image.convert("RGB"))
+        print(f"Writing to {animation_path}...")
+        images[0].save(animation_path, save_all=True, append_images=images[1:], duration=200, loop=0)
+    if len(paths) >= 2:
+        record = {"native_frame_paths": [path.name for path in paths],
+                  "native_frame_sha256": {path.name: file_sha256(path) for path in paths}}
+        print(f"Writing to {manifest_path}...")
+        with manifest_path.open('x', encoding='utf-8') as stream:
+            json.dump(record, stream, indent=2)
+            stream.write('\n')
+    return data, chain, paths
 
 
 def main():

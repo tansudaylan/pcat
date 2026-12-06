@@ -32,7 +32,7 @@ and multiple-chain runs.
    * ``boolmakeplotinit``, ``boolmakeplotfram``, ``boolmakeplotfinlpost``, and
        ``makeanim`` for visual-output controls. Set ``boolmakeanimprop=True`` to
          render every proposed candidate before its accept/reject decision and
-         assemble ``proposal_candidates.gif``. Recording every candidate can
+         assemble ``pcat_proposal_candidates.gif``. Recording every candidate can
          produce a large file, so this option is disabled by default.
    * ``numbframanim`` to record that many chain-0 states for animations, one
        third spread over burn-in starting from the initial state and two
@@ -133,6 +133,9 @@ Neural transdimensional proposals
    The returned sample axis follows the completed state's retained draws.
    Convergence-based stopping can make it shorter than ``sample_count``.
    Parameter draws and log posteriors retain the same worker and sweep order.
+   Array-valued likelihood contributions are summed before a custom prior is
+   added once. Earlier runs with array-valued likelihoods and custom priors
+   should be rerun because older versions added the prior to every contribution.
 
 .. py:function:: pcat.sampling.sample_posterior(gdat, numbsampwalk, retr_llik, listnamepara, listlablpara, scalpara, minmpara, maxmpara, **options)
 
@@ -272,9 +275,15 @@ Catalogs and fits
 
 .. py:function:: pcat.plotting.plot_condensed_catalog_trace(state, output_path, position="xpos", amplitude="flux", population=0, position_label=None, amplitude_label=None, typefileplot="png")
 
-   Plot condensed-source positions against retained sample index, with marker
-   color showing the requested amplitude. This view requires source associations
-   produced by ``retr_condcatl`` and does not infer a source where it was absent.
+   Plot condensed-source positions and amplitudes in separate panels for each
+   chain against saved MCMC sweeps. Older states without saved sweep indices use
+   the retained sample index within each chain. This view requires associations
+   from ``retr_condcatl`` and does not infer a source where it was absent.
+
+.. py:function:: pcat.plotting.has_one_dimensional_prediction(state)
+
+   Return whether the state contains aligned data and posterior model counts
+   along exactly one nontrivial axis.
 
 .. py:function:: pcat.plotting.plot_posterior_predictive(state, output_path, axis_values=None, axis_label="Data axis", data_label="Counts per bin", typefileplot="png", seed=0)
 
@@ -417,6 +426,11 @@ Animations
    stretch (1st to 99.5th percentile of all finite pixels), ``title`` above
    and each label below its image.
 
+.. py:class:: pcat.plotting.PosteriorAnimationPanel(label, pattern=None, static_image=None, manifest_pattern=None, manifest_key="histogram")
+
+   Describe a labeled sequence of posterior frames or a static image in a
+   collage, with optional manifest-backed frame selection.
+
 .. py:function:: pcat.plotting.make_posterior_animation_collage(output_path=DEFAULT_POSTERIOR_COLLAGE, examples_root=EXAMPLES_ROOT, panels=POSTERIOR_ANIMATION_PANELS, frame_count=24, duration_ms=80, panel_size=720)
 
    Combine posterior frame sequences of several examples into one synchronized
@@ -448,6 +462,12 @@ Instrument response
 
    Evaluate peak-normalized Gaussian, one-sided exponential-decay, FRED, or
    Davenport empirical flare profiles.
+
+.. py:function:: pcat.time_series.template_birth_proposal_from_counts(observed_counts, baseline_counts, templates, flux_minimum, flux_maximum, *args, variance_floor=1.0, **kwargs)
+
+   Construct a template-matched proposal using observed counts minus the baseline
+   as residuals and observed counts floored at ``variance_floor`` as variances.
+   Additional options are passed to ``retr_dictpropelemtmpl``.
 
 .. py:function:: pcat.time_series.log_likelihood_transit_times(observed_times, predicted_times, timing_errors)
 
@@ -500,7 +520,7 @@ Example analyses
 
 .. py:function:: pcat.demo.add_smoke_argument(parser, help=None)
 
-   Compatibility re-export of :func:`tdpy.cli.add_smoke_argument`, which
+   Compatibility re-export of ``tdpy.cli.add_smoke_argument``, which
    registers the shared boolean ``--smoke`` option on an existing parser. An
    optional help string preserves example-specific guidance.
 
@@ -528,6 +548,25 @@ Catalog analysis
 
    Match each source to compatible nearby targets. The result reports source
    matches and can include the best target confidence and significance.
+
+.. py:function:: pcat.associate_reference_catalogs(coordinates_model, values_model, reference_catalogs, distance_maximum, value_difference_maximum)
+
+   Compare one model catalog with each ``(coordinates, values)`` reference
+   independently. Candidate pairs must lie strictly inside both thresholds.
+   Nearest-first one-to-one matching returns model and reference indices,
+   reference completeness, and the unmatched model fraction for each catalog.
+   A rate with an empty denominator is NaN. The greedy assignment need not
+   maximize the number of matches, and the unmatched fraction depends on the
+   reference catalog's coverage and completeness.
+
+.. py:function:: pcat.associate_posterior_reference_catalogs(state, reference_catalogs, distance_maximum, value_difference_maximum, *, coordinate_names=('xpos', 'ypos'), value_name='flux', population=0)
+
+   Apply these associations independently to each retained catalog of a PCAT
+   posterior. For each supplied reference, the returned completeness and
+   false-discovery arrays have shape ``(draws per chain, chains)``; nested
+   ``matches`` contain the corresponding model and reference indices. Specify
+   feature names appropriate to the catalog and thresholds in their units.
+   These comparisons are post-processing, not a change to the likelihood.
 
 .. py:function:: pcat.posterior_convergence(state, max_rhat=1.05, min_effective_sample_size=200.0)
 
@@ -578,6 +617,17 @@ Catalog analysis
 
 Roman lens benchmark
 --------------------
+
+.. py:function:: pcat.roman_lens.render_source_plane_catalog(config, einstein_radius, source_components, source_sigma)
+
+   Ray-trace circular Gaussian source-plane components through a fixed
+   singular isothermal sphere using Chalcedon, integrate over detector pixels,
+   and apply a circular Gaussian PSF. Rows contain source-plane x and y in
+   arcseconds and unlensed integrated flux in electrons. ``source_sigma`` and
+   ``einstein_radius`` are in arcseconds. The result excludes background and
+   preserves surface brightness rather than normalizing the lensed image to a
+   fixed total. Elliptical PSFs and grids sampling the singular lens center are
+   rejected. An empty ``(0, 3)`` catalog produces a zero image.
 
 .. py:function:: pcat.roman_lens.simulate_population(number_lenses=500, seed=814, config=None)
 

@@ -72,16 +72,16 @@ Visual products
 ``post/fram`` contains snapshots across the chain. ``post/finl`` contains final
 posterior summaries and their plots. ``post/anim`` contains GIFs assembled from
 frame plots. When proposal metadata is present, it also contains
-``proposal_activity.gif`` with cumulative attempts and acceptances and
-``proposal_sequence.gif`` with proposal labels on saved chain-state frames.
+``pcat_proposal_activity.gif`` with cumulative attempts and acceptances and
+``pcat_proposal_sequence.gif`` with proposal labels on saved chain-state frames.
 With ``boolmakeanimprop=True``, ``post/fram`` also contains one
 ``proposal_candidates_swep#########.png`` per sweep of worker zero and
-``post/anim/proposal_candidates.gif`` contains all of those attempted states,
+``post/anim/pcat_proposal_candidates.gif`` contains all of those attempted states,
 including rejected candidates. Candidate frames are not posterior samples.
 Empty optional directories are removed at successful completion.
 
 Final model and residual maps
-----------------------------
+-----------------------------
 
 PCAT's final ``pdfncntpmodl`` map shows the pixelwise median of the retained
 model images. Its ``pdfncntpresi`` map shows observed data minus that median
@@ -102,6 +102,45 @@ Older runs with recorded animation snapshots use those sparse chain-1 states
 and label the figure accordingly. No missing burn-in history is invented.
 Probability histograms use separate ``*_hist`` filenames.
 
+With plotting enabled and at least two burn-in sweeps, each chain writes
+``post/opti/burn_in_sample_covariance<chain>.png`` (or ``.pdf``) at the
+burn-in boundary. It is the sample covariance of the base parameters in unit
+coordinates, including their off-diagonal terms. Burn-in states can be
+nonstationary, so this matrix is neither a posterior covariance estimate nor
+the Hessian-derived proposal covariance.
+
+``post/finl/mcmc_likelihood_changes.png`` (or ``.pdf``) shows the change in
+log likelihood between consecutive recorded states in each chain and a
+histogram of finite changes. Zero changes are retained, including those from
+rejected proposals. This step-to-step quantity differs from an element's
+``deltllik``, which compares the model with and without that element.
+
+New runs also save candidate-minus-current log likelihoods for each evaluated
+proposal in ``listpostdeltllikprop``. With final plotting enabled,
+``post/finl/mcmc_proposal_likelihood_changes.png`` (or ``.pdf``) shows their
+trace and histogram, coloring accepted and rejected proposals separately.
+Both use a symmetric logarithmic scale with a linear region of one nat, so
+small changes and large rejected excursions can be seen together.
+Proposals filtered before evaluation have a missing value; nonfinite evaluated
+differences are excluded and counted on the plot. Older saved states without
+these values cannot show rejected candidate likelihoods. A zero change can
+occur for a likelihood-invariant proposal, and a large accepted decrease can
+be offset by prior or proposal terms, so neither is rejected by a fixed
+likelihood-only threshold. When recorded acceptance probabilities and log
+ratios are present, the plot checks their consistency and rejects an accepted
+proposal with zero recorded probability or an undefined evaluated ratio. Each
+available history is also validated independently when the other is absent.
+When retained likelihood histories are available, consecutive finite states
+are checked against accepted proposal changes and unchanged rejected states,
+allowing for floating-point rounding. Nonfinite comparisons are skipped.
+
+When every retained catalog stores ``deltllik``,
+``post/finl/element_likelihood_differences.png`` (or ``.pdf``) plots each
+finite element value at its retained sweep and a pooled histogram. Points at
+different sweeps do not imply an association between individual elements.
+Stored element counts are checked when available. Missing values do not become
+zero, and nonfinite values are excluded with their count shown on the figure.
+
 Sampler-frame residual animations continue to show data minus each frame's
 model. They show chain evolution, while the final residual map summarizes
 the retained samples. Use ``proc_anim(strgcnfg, pathbase=project_root)`` to
@@ -113,18 +152,25 @@ Condensed catalogs and association
 Transdimensional runs always retain the sampled catalogs in
 ``listpostdictelem``, ``listpostindxelemfull``, and related final-state arrays.
 With ``boolcondcatl=True`` and supported two-dimensional spatial elements,
-final processing groups samples by ``xpos`` and ``ypos`` into a condensed
-catalog. ``dictglob["liststkscond"]`` stores the grouped samples,
+final processing attempts to group samples by ``xpos`` and ``ypos`` into a
+condensed catalog. Retained catalogs with zero elements produce an empty summary.
+Construction is skipped when posterior samples are unavailable or a compatibility
+error occurs. ``dictglob["liststkscond"]`` stores the grouped samples,
 ``dictglob["poststkscond"]`` stores their median and 16th/84th percentiles, and
 ``prvl`` stores the prevalence of each condensed element across retained
 catalogs. Reference-catalog association and completeness products use this
 post-sampling representation. They are not likelihood terms.
 
-The current condensation algorithm is spatial. Spectral lines, stellar flares,
-and Keplerian radial-velocity elements do not expose the required ``xpos`` and
-``ypos`` pair, so those workflows retain the sampled catalogs without a
-condensed summary. Set ``boolcondcatl=False`` to skip condensation explicitly,
-as the lightweight demo defaults do.
+The default condensation coordinates are spatial. For spectral lines, stellar
+flares, or Keplerian radial-velocity elements, pass one or two suitable feature
+names with ``condcatl_coordinate_names`` and a positive tolerance in their input
+units with ``condcatl_distance_maximum``. The lower-level ``retr_condcatl``
+function also accepts these choices. Set ``boolcondcatl=False`` to skip
+automatic condensation explicitly, as the lightweight demo defaults do.
+Active coordinate values must be finite, unmasked real scalars. The lower-level
+function raises ``ValueError`` for invalid coordinates rather than silently
+omitting those elements. Automatic final processing still catches construction
+errors and can leave the condensed product unavailable.
 
 Convergence and interpretation
 ------------------------------
@@ -177,10 +223,10 @@ the final posterior alone.
    )
    result = sampling.sample(**configuration)
 
-After a completed, converged run, ``proposal_sequence.gif`` contains the saved
+After a completed, converged run, ``pcat_proposal_sequence.gif`` contains the saved
 retained states from sweeps at or after ``numbburn``. It visualizes the
 post-burn-in chain, whose states remain correlated.
-``proposal_candidates.gif`` contains every recorded worker-zero proposal,
+``pcat_proposal_candidates.gif`` contains every recorded worker-zero proposal,
 including rejected candidates and burn-in transitions. Both files are written
 under ``<run>/visuals/post/anim/``. The maintained
 ``examples/proposal_state_animation/`` run enables both and displays both GIFs.
@@ -200,6 +246,9 @@ the data, model, residual, likelihood, count-scatter, and catalog-histogram
 frames before assembling GIFs. Replay uses the recorded models and catalogs
 without advancing the sampler. Catalog overlays are omitted during replay.
 Existing GIFs are rebuilt whenever their source frames are newer.
+For a newer existing GIF, source frames are removed only when every decoded GIF
+frame matches the corresponding source image exactly in RGB. A mismatch,
+unreadable GIF, or lossy palette conversion leaves the source frames in place.
 
 Reproducibility checklist
 -------------------------

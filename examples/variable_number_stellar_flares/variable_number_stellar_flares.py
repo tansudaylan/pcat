@@ -17,13 +17,19 @@ from tdpy.verbosity import print
 
 import argparse
 from tdpy.cli import add_plot_arguments
-from datetime import datetime, timezone
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import tdpy
 from tdpy import retr_lcurmodl_flarsing
+from tdpy.angles import arcseconds_to_radians
+from tdpy.grids import unit_interval_midpoints
+from tdpy.numerics import arithmetic_midpoint
+from tdpy.paths import utc_microsecond_timestamp, utc_second_timestamp, validate_roundtrip_second_timestamp
+from tdpy.serialization import file_sha256
+from tdpy.statistics import percentile_triplet
+from tdpy.time_units import days_to_minutes, minutes_per_day
 from pcat.demo import (
     configure_example_style,
     load_example_posterior,
@@ -52,19 +58,20 @@ MINM_AMPL_FLAR, MAXM_AMPL_FLAR = 0.30, 0.38  # [relative flux above baseline]
 SLOP_AMPL_FLAR = 2.0  # power-law index of the illustrative flare amplitude distribution
 MINM_SCAL_RISE, MAXM_SCAL_RISE = 3.0, 10.0  # [minute]
 MINM_RATI_FALL_RISE, MAXM_RATI_FALL_RISE = 3.0, 8.0  # fall/rise time-scale ratio
+MINUTES_PER_DAY = minutes_per_day()  # [minute / day]
 LIMITS = {
     # a floor above half the brightest flare keeps one flare from being fit as two stacked halves
     "flux": (1300.0, 1.0e4),  # [counts per bin], peak excess
     # the simulated rise and fall time-scale ranges, so births propose plausible flare shapes
-    "scalrise": (MINM_SCAL_RISE / 1440.0, MAXM_SCAL_RISE / 1440.0),  # [day]
-    "scalfall": (MINM_RATI_FALL_RISE * MINM_SCAL_RISE / 1440.0,
-                 MAXM_RATI_FALL_RISE * MAXM_SCAL_RISE / 1440.0),  # [day]
+    "scalrise": (MINM_SCAL_RISE / MINUTES_PER_DAY, MAXM_SCAL_RISE / MINUTES_PER_DAY),  # [day]
+    "scalfall": (MINM_RATI_FALL_RISE * MINM_SCAL_RISE / MINUTES_PER_DAY,
+                 MAXM_RATI_FALL_RISE * MAXM_SCAL_RISE / MINUTES_PER_DAY),  # [day]
 }
 FLARE_WIDTH_BOUNDS = {
-    "flargauss": {"fwhm": (4.0 / 1440.0, 180.0 / 1440.0)},
-    "flarexpd": {"scalfall": (5.0 / 1440.0, 240.0 / 1440.0)},
+    "flargauss": {"fwhm": (4.0 / MINUTES_PER_DAY, 180.0 / MINUTES_PER_DAY)},
+    "flarexpd": {"scalfall": (5.0 / MINUTES_PER_DAY, 240.0 / MINUTES_PER_DAY)},
     "flarfred": {"scalrise": LIMITS["scalrise"], "scalfall": LIMITS["scalfall"]},
-    "flardav": {"fwhm": (5.0 / 1440.0, 180.0 / 1440.0)},
+    "flardav": {"fwhm": (5.0 / MINUTES_PER_DAY, 180.0 / MINUTES_PER_DAY)},
 }
 FLARE_PARAMETER_SCALES = {"flux": 0.01, "elin": 1.0e-3, "fwhm": 0.02,
                           "scalrise": 0.02, "scalfall": 0.02}
@@ -83,16 +90,16 @@ def simulate_flare_catalog(rng):
     numbflar = rng.integers(MINM_NUMB_FLAR, MAXM_NUMB_FLAR + 1)
     timeflar = TIME_OFFSET_DAYS + np.sort(rng.uniform(0.05 * DURATION_DAYS, 0.95 * DURATION_DAYS, numbflar))
     amplflar = tdpy.icdf_powr(rng.random(numbflar), MINM_AMPL_FLAR, MAXM_AMPL_FLAR, SLOP_AMPL_FLAR)
-    scalrise = rng.uniform(MINM_SCAL_RISE, MAXM_SCAL_RISE, numbflar) / (24.0 * 60.0)  # [day]
+    scalrise = rng.uniform(MINM_SCAL_RISE, MAXM_SCAL_RISE, numbflar) / MINUTES_PER_DAY  # [day]
     scalfall = scalrise * rng.uniform(MINM_RATI_FALL_RISE, MAXM_RATI_FALL_RISE, numbflar)  # [day]
     return {"timeflar": timeflar, "amplflar": amplflar, "scalrise": scalrise, "scalfall": scalfall}
 
 
 def simulate_light_curve(catalog, rng):
     """Return time bin edges [day], observed counts, and the expected (noise-free) count rate."""
-    numbtime = int(round(DURATION_DAYS * 24.0 * 60.0 / CADENCE_MINUTES))
+    numbtime = int(round(days_to_minutes(DURATION_DAYS, floating_factors=True) / CADENCE_MINUTES))
     edges = TIME_OFFSET_DAYS + np.linspace(0.0, DURATION_DAYS, numbtime + 1)
-    meantime = 0.5 * (edges[1:] + edges[:-1])
+    meantime = arithmetic_midpoint(edges[1:], edges[:-1])
 
     relflux = np.ones_like(meantime)
     for timeflar, amplflar, scalrise, scalfall in zip(
@@ -107,18 +114,18 @@ def simulate_light_curve(catalog, rng):
 
 def build_birth_proposal(edges, observed_counts, flare_profile="flarfred"):
     """Return a matched-filter flare birth density on PCAT's log-uniform peak-time grid."""
-    meantime = 0.5 * (edges[1:] + edges[:-1])  # [day]
+    meantime = arithmetic_midpoint(edges[1:], edges[:-1])  # [day]
     minimum, maximum = edges[0], edges[-1]  # [day]
-    peak_times = minimum * (maximum / minimum) ** ((np.arange(1000) + 0.5) / 1000)  # [day]
+    peak_times = minimum * (maximum / minimum) ** unit_interval_midpoints(1000)  # [day]
     ones = np.ones(peak_times.size)
     if flare_profile == "flargauss":
-        shape_parameters = {"fwhm": 30.0 / 1440.0 * ones}
+        shape_parameters = {"fwhm": 30.0 / MINUTES_PER_DAY * ones}
     elif flare_profile == "flarexpd":
-        shape_parameters = {"decay_time": 30.0 / 1440.0 * ones}
+        shape_parameters = {"decay_time": 30.0 / MINUTES_PER_DAY * ones}
     elif flare_profile == "flarfred":
-        shape_parameters = {"rise_time": 6.0 / 1440.0 * ones, "decay_time": 30.0 / 1440.0 * ones}
+        shape_parameters = {"rise_time": 6.0 / MINUTES_PER_DAY * ones, "decay_time": 30.0 / MINUTES_PER_DAY * ones}
     elif flare_profile == "flardav":
-        shape_parameters = {"fwhm": 30.0 / 1440.0 * ones}
+        shape_parameters = {"fwhm": 30.0 / MINUTES_PER_DAY * ones}
     else:
         flare_profile_parameters(flare_profile)
         raise AssertionError("unreachable")
@@ -167,7 +174,7 @@ def run_pcat(edges, template, numbswep, proposal, flare_profile="flarfred", *,
                   "listnamediff": ["back0000"]},
         # peak excess counts [counts per bin] and rise/fall time scales [day]
         limtparaelem=limits,
-        maxmgangdata=100.0 / (3600.0 * 180.0 / np.pi),  # [rad], unused for non-spatial data
+        maxmgangdata=arcseconds_to_radians(100.0),  # [rad], unused for non-spatial data
         anlytype="spec",
         fittminmnumbelempop0=0,
         fittmaxmnumbelempop0=10,
@@ -200,28 +207,31 @@ def run_pcat(edges, template, numbswep, proposal, flare_profile="flarfred", *,
 def plot_light_curve_fit(meantime, obsvcnts, catalog, posterior, typefileplot, colrfore, time_tag=None):
     """Simulated data, injected ground-truth flares, and PCAT's posterior model versus time."""
     modl = posterior.listpostcntpmodl[:, :, 0, 0]
-    quantiles = np.percentile(modl, [16.0, 50.0, 84.0], axis=0)
+    quantiles = percentile_triplet(modl, axis=0)
     figure, axes = plt.subplots(2, 1, figsize=(7.0, 4.4), sharex=True, gridspec_kw={"height_ratios": [3, 1]})
-    axes[0].step((meantime - TIME_OFFSET_DAYS) * 24.0, obsvcnts, where="mid", color=colrfore, lw=0.6, label="Simulated counts")
-    for timeflar in catalog["timeflar"]:
-        axes[0].axvline((timeflar - TIME_OFFSET_DAYS) * 24.0, color="C3", ls=":", lw=0.8)
-    axes[0].fill_between((meantime - TIME_OFFSET_DAYS) * 24.0, quantiles[0], quantiles[2], color="C0", alpha=0.4, lw=0)
+    axes[0].plot((meantime - TIME_OFFSET_DAYS) * 24.0, obsvcnts, marker=".", markersize=2, linestyle="none", color=colrfore, label="Simulated counts")
+    for index, timeflar in enumerate(catalog["timeflar"]):
+        axes[0].axvline((timeflar - TIME_OFFSET_DAYS) * 24.0, color="C3", ls=":", lw=0.8,
+                        label="Injected flare time" if index == 0 else None)
+    axes[0].fill_between((meantime - TIME_OFFSET_DAYS) * 24.0, quantiles[0], quantiles[2], color="C0", alpha=0.4, lw=0,
+                         label="68% posterior interval")
     axes[0].plot((meantime - TIME_OFFSET_DAYS) * 24.0, quantiles[1], color="C0", lw=1.0, label="PCAT posterior median model")
     axes[0].axhline(BASELINE_COUNT_RATE, color="C2", ls="--", lw=1.0, label="Quiescent baseline")
     axes[0].set_ylabel("Counts per 2 min bin")
-    axes[0].legend(loc="upper right", fontsize=8)
+    figure.legend(loc="upper center", bbox_to_anchor=(0.5, 0.98), ncol=2, fontsize=8,
+                  fancybox=True, framealpha=1)
     sigma = np.sqrt(np.clip(obsvcnts, 1.0, None))
-    axes[1].step((meantime - TIME_OFFSET_DAYS) * 24.0, (obsvcnts - quantiles[1]) / sigma, where="mid", color=colrfore, lw=0.6)
+    axes[1].plot((meantime - TIME_OFFSET_DAYS) * 24.0, (obsvcnts - quantiles[1]) / sigma, marker=".", markersize=2, linestyle="none", color=colrfore)
     axes[1].axhline(0.0, color="0.5", lw=0.8)
     axes[1].set_ylabel(r"Residual [$\sigma$]")
     axes[1].set_xlabel("Time [hour]")
-    figure.subplots_adjust(hspace=0.05)
+    figure.subplots_adjust(hspace=0.05, top=0.76)
     return save_flare_figure(figure, "variable_number_stellar_flares_light_curve_fit", typefileplot, time_tag)
 
 
-def render_flare_posterior_frames(meantime, observed_counts, posterior):
+def render_flare_posterior_frames(meantime, observed_counts, posterior, *, require_nonzero_catalog=False):
     """Render simulated photometry and PCAT flare models from the prior draw to posterior samples."""
-    snapshots = animation_states(posterior)
+    snapshots = animation_states(posterior, require_nonzero_catalog=require_nonzero_catalog)
     models = np.array([np.asarray(snapshot["cntpmodl"], dtype=float)[:, 0, 0] for snapshot in snapshots])
     if not np.isfinite(observed_counts).all() or not np.isfinite(models).all():
         raise ValueError("Flare animation requires finite observations and model draws")
@@ -232,7 +242,7 @@ def render_flare_posterior_frames(meantime, observed_counts, posterior):
     upper = maximum + 0.25 * span  # [counts per bin]
     visual_root = EXAMPLE_PATH / "visuals"
     visual_root.mkdir(parents=True, exist_ok=True)
-    tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    tag = utc_microsecond_timestamp()
     paths = []
     phase_labels = animation_phase_labels(snapshots)
     count_width = len(str(max(int(np.ravel(snapshot["numbelem"])[0]) for snapshot in snapshots)))
@@ -250,6 +260,9 @@ def render_flare_posterior_frames(meantime, observed_counts, posterior):
         axis.grid(False)
         axis.legend(loc="upper right", framealpha=1, facecolor="white", prop={"family": "monospace"})
         path = visual_root / f"flare_photometry_{tag}_swep{snapshot['cntrswep']:09d}.png"
+        from pcat.paths import prefix_visual_filename
+
+        path = prefix_visual_filename(path)
         print(f"Writing to {path}...")
         figure.savefig(path, dpi=200, bbox_inches="tight", facecolor="white")
         plt.close(figure)
@@ -298,7 +311,6 @@ def save_flare_figure(figure, name, typefileplot, time_tag=None):
 
 def main():
     global EXAMPLE_PATH, PATH_INPT
-    import hashlib
     import json
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -311,17 +323,16 @@ def main():
     add_plot_arguments(parser)
     parser.add_argument("--typeplotback", choices=("white", "dark"), default="white")
     parser.add_argument("--skip-sampling", action="store_true", help="Replot an existing chain.")
-    parser.add_argument("--time-tag", default=datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"))
+    parser.add_argument("--time-tag", default=utc_second_timestamp())
     arguments = parser.parse_args()
-    if datetime.strptime(arguments.time_tag, "%Y%m%d_%H%M%S").strftime("%Y%m%d_%H%M%S") != arguments.time_tag:
-        raise ValueError("time-tag must use YYYYMMDD_HHMMSS")
+    validate_roundtrip_second_timestamp(arguments.time_tag, error_message="time-tag must use YYYYMMDD_HHMMSS")
     EXAMPLE_PATH = arguments.output_root.resolve()
     if list((EXAMPLE_PATH / "visuals").glob(f"*_{arguments.time_tag}.*")):
         raise FileExistsError("Refusing to overwrite an earlier flare output set")
     base_name = RUN_NAME if arguments.profile == "flarfred" else f"{RUN_NAME}_{arguments.profile}"
     run_name = arguments.run_name or (
         base_name if arguments.skip_sampling
-        else f"{base_name}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+        else f"{base_name}_{utc_second_timestamp()}"
     )
     run_root = Path(retr_pathrun(EXAMPLE_PATH, run_name))
     if not arguments.skip_sampling:
@@ -341,20 +352,21 @@ def main():
         f"{EXAMPLE_PATH.name}/data/outp/{run_name}/gdatfinlpost", output_root=EXAMPLE_PATH,
     )
     colrfore = configure_example_style(arguments.typeplotback)
-    frames = render_flare_posterior_frames(meantime, obsvcnts, posterior)
+    frames = render_flare_posterior_frames(meantime, obsvcnts, posterior, require_nonzero_catalog=True)
     figures = [
         plot_light_curve_fit(meantime, obsvcnts, catalog, posterior, arguments.typefileplot, colrfore, arguments.time_tag),
         plot_flare_catalog_samples(catalog, posterior, arguments.typefileplot, colrfore, arguments.time_tag),
         plot_flare_count_posterior(catalog, posterior, arguments.typefileplot, colrfore, arguments.time_tag),
     ]
     record = {"run_name": run_name, "time_tag": arguments.time_tag,
-              "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+              "source_sha256": file_sha256(Path(__file__)),
               "native_frame_paths": [path.name for path in frames],
-              "native_frame_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in frames},
+              "native_frame_sha256": {path.name: file_sha256(path) for path in frames},
               "observation_bins": len(obsvcnts), "observed_minimum": float(np.min(obsvcnts)),
               "observed_maximum": float(np.max(obsvcnts)), "input_kind": "Seeded simulated stellar photometry",
               "figure_paths": [path.name for path in figures]}
-    target = EXAMPLE_PATH / "visuals" / f"flare_collage_run_{arguments.time_tag}.json"
+    target = EXAMPLE_PATH / "data" / f"flare_collage_run_{arguments.time_tag}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {target}...")
     with target.open("x", encoding="utf-8") as stream:
         json.dump(record, stream, indent=2)

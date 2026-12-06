@@ -1,7 +1,6 @@
 """Compare source-count inference in simulated images with a numerical reference."""
 
 import argparse
-import hashlib
 import json
 import platform
 import time
@@ -11,11 +10,17 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from scipy.special import expit, gammaln, logsumexp, ndtr, ndtri
+from scipy.special import expit, gammaln, logsumexp, ndtr
 
 from pcat import NeuralElementProposal, forward_model_image
 from pcat.transdimensional import sample_catalog
-from pcat.diagnostics import autocorrelation_time, gelman_rubin
+from pcat.diagnostics import autocorrelation_time, catalog_count_probabilities, gelman_rubin
+from pcat.neural_proposals import normalized_log_weights, numpy_silu_network
+from pcat.proposals import bounded_cdf_index, truncated_normal_quantile, truncated_unit_normal_density
+from tdpy.numerics import has_masked_or_complex_values
+from tdpy.paths import local_second_timestamp
+from tdpy.serialization import file_sha256
+from tdpy.statistics import standard_gaussian_integral, sum_squared_normalized_residuals
 from tdpy.verbosity import print
 
 IMAGE_SHAPE = (9, 9)
@@ -57,13 +62,9 @@ class PointSourceSelection:
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
-        output = (features - self.mean) / self.scale
-        for index, (weight, bias) in enumerate(self.layers):
-            output = weight @ output + bias
-            if index < len(self.layers) - 1:
-                output = output * expit(output)
+        output = numpy_silu_network(features, self.mean, self.scale, self.layers)
         count = self.components
-        weights = np.exp(output[:count] - logsumexp(output[:count]))
+        weights = normalized_log_weights(output[:count])
         means = expit(output[count:3 * count].reshape(count, 2))
         scales = self.minimum_scale + (0.5 - self.minimum_scale) * expit(output[3 * count:5 * count].reshape(count, 2))
         lower = ndtr(-means / scales)
@@ -81,12 +82,13 @@ class PointSourceSelection:
         if generator.random() < self.uniform_fraction:
             return generator.random(2)
         weights, means, scales, lower, upper, pixel_probabilities = self.parameters(features)
-        component = min(int(np.searchsorted(np.cumsum(weights), generator.random())), self.components - 1)
-        pixel = min(np.searchsorted(np.cumsum(pixel_probabilities[component]), generator.random()), self.position_count - 1)
+        component = bounded_cdf_index(np.cumsum(weights), generator.random(), self.components - 1)
+        pixel = bounded_cdf_index(np.cumsum(pixel_probabilities[component]), generator.random(), self.position_count - 1, as_int=False)
         coordinate = (pixel + generator.random()) / self.position_count
-        probability = lower[component, 1] + generator.random() * (upper[component, 1] - lower[component, 1])
-        probability = np.clip(probability, np.nextafter(0.0, 1.0), np.nextafter(1.0, 0.0))
-        flux = means[component, 1] + scales[component, 1] * ndtri(probability)
+        flux = truncated_normal_quantile(
+            generator.random(), means[component, 1], scales[component, 1],
+            lower[component, 1], upper[component, 1],
+        )
         return np.array([coordinate, flux])
 
     def log_prob(self, features, unit):
@@ -96,8 +98,9 @@ class PointSourceSelection:
         weights, means, scales, lower, upper, pixel_probabilities = self.parameters(features)
         pixel = min(int(unit[0] * self.position_count), self.position_count - 1)
         pixel_mass = pixel_probabilities[:, pixel]
-        flux_density = np.exp(-0.5 * ((unit[1] - means[:, 1]) / scales[:, 1])**2)
-        flux_density /= np.sqrt(2.0 * np.pi) * scales[:, 1] * (upper[:, 1] - lower[:, 1])
+        flux_density = truncated_unit_normal_density(
+            unit[1], means[:, 1], scales[:, 1], normalization_mass=upper[:, 1] - lower[:, 1],
+        )
         density = self.position_count * np.dot(weights * pixel_mass, flux_density)
         return float(np.log((1.0 - self.uniform_fraction) * density + self.uniform_fraction))
 
@@ -134,7 +137,7 @@ class PixelSourceSelection:
                 normalizer = torch.special.ndtr((1.0 - center) / spread) - torch.special.ndtr(-center / spread)
                 log_density = (torch.log_softmax(logits, dim=1)[rows, selected]
                                - 0.5 * ((flux[indices] - center) / spread)**2
-                               - torch.log(spread * np.sqrt(2.0 * np.pi) * normalizer))
+                               - torch.log(spread * standard_gaussian_integral(use_numpy=True) * normalizer))
                 joint = torch.logaddexp(log_density + np.log(0.9), torch.full_like(log_density, np.log(0.1 / position_count)))
                 loss = -joint.mean()
                 optimizer.zero_grad(set_to_none=True)
@@ -154,13 +157,9 @@ class PixelSourceSelection:
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
-        output = (features - self.mean) / self.scale
-        for index, (weight, bias) in enumerate(self.layers):
-            output = weight @ output + bias
-            if index < len(self.layers) - 1:
-                output = output * expit(output)
+        output = numpy_silu_network(features, self.mean, self.scale, self.layers)
         logits, center, spread = np.split(output, 3)
-        weights = np.exp(logits - logsumexp(logits))
+        weights = normalized_log_weights(logits)
         center = expit(center)
         spread = 0.005 + 0.495 * expit(spread)
         lower, upper = ndtr(-center / spread), ndtr((1.0 - center) / spread)
@@ -174,17 +173,17 @@ class PixelSourceSelection:
         if generator.random() < 0.1:
             return generator.random(2)
         weights, center, spread, lower, upper = self.parameters(features)
-        pixel = min(int(np.searchsorted(np.cumsum(weights), generator.random())), self.position_count - 1)
-        quantile = np.clip(lower[pixel] + generator.random() * (upper[pixel] - lower[pixel]),
-                           np.nextafter(0.0, 1.0), np.nextafter(1.0, 0.0))
-        flux = center[pixel] + spread[pixel] * ndtri(quantile)
+        pixel = bounded_cdf_index(np.cumsum(weights), generator.random(), self.position_count - 1)
+        flux = truncated_normal_quantile(generator.random(), center[pixel], spread[pixel],
+                         lower[pixel], upper[pixel])
         return np.array([(pixel + generator.random()) / self.position_count, flux])
 
     def log_prob(self, features, unit):
         weights, center, spread, lower, upper = self.parameters(features)
         pixel = min(int(unit[0] * self.position_count), self.position_count - 1)
-        flux_density = np.exp(-0.5 * ((unit[1] - center[pixel]) / spread[pixel])**2)
-        flux_density /= np.sqrt(2.0 * np.pi) * spread[pixel] * (upper[pixel] - lower[pixel])
+        flux_density = truncated_unit_normal_density(
+            unit[1], center[pixel], spread[pixel], normalization_mass=upper[pixel] - lower[pixel],
+        )
         return float(np.log(0.9 * self.position_count * weights[pixel] * flux_density + 0.1))
 
     def save(self, output):
@@ -271,12 +270,8 @@ class NeuralCatalogSelection:
         gram = templates.T @ (templates - templates.mean(axis=0)) / PIXEL_NOISE**2
         probability = np.array([0.4, 0.4, 0.2])
         if learned:
-            output = (initial_features - self.count_mean) / self.count_scale
-            for index, (weight, bias) in enumerate(self.count_layers):
-                output = weight @ output + bias
-                if index < len(self.count_layers) - 1:
-                    output = output * expit(output)
-            probability = 0.95 * np.exp(output - logsumexp(output)) + 0.05 * probability
+            output = numpy_silu_network(initial_features, self.count_mean, self.count_scale, self.count_layers)
+            probability = 0.95 * normalized_log_weights(output) + 0.05 * probability
         background_scale = PIXEL_NOISE / np.sqrt(observations.size)
         template_means = templates.mean(axis=0)
         observed_mean = observations.mean()
@@ -309,15 +304,14 @@ class NeuralCatalogSelection:
             return value
 
         def draw(generator):
-            count = min(int(np.searchsorted(count_cumulative, generator.random())), MAXIMUM_SOURCES)
+            count = bounded_cdf_index(count_cumulative, generator.random(), MAXIMUM_SOURCES)
             catalog = np.empty((0, 2))
             for index in range(count):
                 unit = (self.sources.sample(features(catalog, count - index), generator)
                         if learned else generator.random(2))
                 catalog = np.vstack((catalog, unit * np.array([1.0, MAXIMUM_FLUX])))
             mean, lower, upper = background_parameters(catalog)
-            quantile = np.clip(lower + generator.random() * (upper - lower), np.nextafter(0.0, 1.0), np.nextafter(1.0, 0.0))
-            background = mean + background_scale * ndtri(quantile)
+            background = truncated_normal_quantile(generator.random(), mean, background_scale, lower, upper)
             return np.array([background]), catalog
 
         def density(base, catalog):
@@ -329,7 +323,7 @@ class NeuralCatalogSelection:
                 log_probability += source_density - np.log(MAXIMUM_FLUX)
             mean, lower, upper = background_parameters(catalog)
             log_probability += (-0.5 * ((base[0] - mean) / background_scale)**2
-                                - np.log(np.sqrt(2.0 * np.pi) * background_scale * (upper - lower)))
+                                - np.log(standard_gaussian_integral(use_numpy=True) * background_scale * (upper - lower)))
             return float(log_probability)
 
         return draw, density
@@ -361,6 +355,132 @@ def simulate_image(seed, catalog, background=100.0, source_pixels=None):
     return observed.reshape(IMAGE_SHAPE), expected.reshape(IMAGE_SHAPE)
 
 
+def catalog_image_log_likelihood(observed, background, catalog, templates):
+    """Score a source catalog against a synthetic image."""
+    residual = observed.ravel() - background - source_image(catalog, templates)
+    return -0.5 * float(sum_squared_normalized_residuals(residual, PIXEL_NOISE))
+
+
+def fixed_catalog_log_likelihood(values, state):
+    """Score a fixed-size source catalog using the synthetic image likelihood."""
+    values = np.asarray(values, dtype=float)
+    catalog = values[1:].reshape(-1, 2)
+    return catalog_image_log_likelihood(state['observed'], values[0], catalog, state['templates'])
+
+
+def compare_catalog_dimensions(observed, *, number_steps=1200, burn_steps=400, seed=17):
+    """Fit fixed zero, one, two, and variable source counts to one synthetic image."""
+    from pcat.fixed import sample_fixed_chains
+
+    if any(isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
+           for value in (number_steps, burn_steps, seed)):
+        raise ValueError('Step counts and seed must be integers.')
+    if number_steps < 2 or not 0 <= burn_steps < number_steps or seed < 0:
+        raise ValueError('Require nonnegative seed and 0 <= burn_steps < number_steps.')
+    if has_masked_or_complex_values(observed):
+        raise ValueError('The image must contain unmasked real values.')
+    observed = np.asarray(observed, dtype=float)
+    if observed.shape != IMAGE_SHAPE or not np.isfinite(observed).all():
+        raise ValueError('The image must be a finite 9-by-9 array.')
+    templates = point_source_templates()
+    state = {'observed': observed.copy(), 'templates': templates}
+    results = {}
+    random_state = np.random.get_state()
+    try:
+        for count in (0, 1, 2):
+            names = ['background']
+            minima, maxima = [BACKGROUND_BOUNDS[0]], [BACKGROUND_BOUNDS[1]]
+            for index in range(count):
+                names.extend((f'position_{index}', f'flux_{index}'))
+                minima.extend((0., 0.))
+                maxima.extend((1., MAXIMUM_FLUX))
+            chains, log_probability = sample_fixed_chains(
+                state, fixed_catalog_log_likelihood, None, names, ['self'] * len(names),
+                np.asarray(minima), np.asarray(maxima), None, None, None, 1,
+                number_steps - burn_steps, burn_steps, seed=seed + count,
+                boolmakeplot=False, boolmakeplotinit=False, boolmakeplotfram=False,
+                boolmakeplotfinlpost=False, boolcondcatl=False, makeanim=False,
+            )
+            draws = chains[0]
+            models = [draw[0] + source_image(draw[1:].reshape(-1, 2), templates) for draw in draws]
+            results[f'fixed_{count}'] = {
+                'mean_model': np.mean(models, axis=0).reshape(IMAGE_SHAPE),
+                'draw_count': len(draws), 'log_probability': log_probability[0],
+            }
+        def likelihood(base, catalog):
+            return catalog_image_log_likelihood(observed, base[0], catalog, templates)
+
+        variable = sample_catalog(
+            likelihood, [BACKGROUND_BOUNDS], [[0., 1.], [0., MAXIMUM_FLUX]],
+            maximum_components=MAXIMUM_SOURCES, count_prior_mean=1., number_steps=number_steps,
+            burn_steps=burn_steps, thinning=1, seed=seed + 3, proposal_fraction=0.1,
+        )
+        models = [base[0] + source_image(catalog, templates)
+                  for base, catalog in zip(variable['base_samples'], variable['catalog_samples'])]
+        results['variable'] = {
+            'mean_model': np.mean(models, axis=0).reshape(IMAGE_SHAPE),
+            'draw_count': len(models), 'component_counts': variable['component_counts'],
+            'log_probability': variable['log_posterior'],
+        }
+    finally:
+        np.random.set_state(random_state)
+    return results
+
+
+def plot_catalog_dimension_comparison(observed, injected_mean, results):
+    """Plot the synthetic image, injected mean, fitted means, and residuals."""
+    import matplotlib.pyplot as plt
+
+    keys = ('fixed_0', 'fixed_1', 'fixed_2', 'variable')
+    raw_models = [results[key]['mean_model'] for key in keys]
+    if any(has_masked_or_complex_values(value)
+           for value in (observed, injected_mean, *raw_models)):
+        raise ValueError('Images must contain unmasked real values.')
+    observed = np.asarray(observed, dtype=float)
+    injected_mean = np.asarray(injected_mean, dtype=float)
+    if (observed.shape != IMAGE_SHAPE or injected_mean.shape != IMAGE_SHAPE
+            or not np.isfinite(observed).all() or not np.isfinite(injected_mean).all()):
+        raise ValueError('Observed and injected images must be finite 9-by-9 arrays.')
+    models = [np.asarray(model, dtype=float) for model in raw_models]
+    if any(model.shape != IMAGE_SHAPE or not np.isfinite(model).all() for model in models):
+        raise ValueError('Each posterior mean model must be a finite 9-by-9 array.')
+    residuals = [observed - model for model in models]
+    lower = min(np.min(image) for image in (observed, injected_mean, *models))
+    upper = max(np.max(image) for image in (observed, injected_mean, *models))
+    residual_limit = max(float(np.max(np.abs(residual))) for residual in residuals)
+    if residual_limit == 0.:
+        residual_limit = 1.
+    figure = plt.figure(figsize=(13., 5.2), layout='constrained')
+    grid = figure.add_gridspec(2, 6, width_ratios=[1., 1., 1., 1., 1., 0.06])
+    axes = np.array([[figure.add_subplot(grid[row, column]) for column in range(5)] for row in range(2)])
+    reference = axes[0, 0].imshow(observed, origin='lower', vmin=lower, vmax=upper, cmap='viridis')
+    axes[0, 0].set_title('Synthetic data')
+    axes[1, 0].imshow(injected_mean, origin='lower', vmin=lower, vmax=upper, cmap='viridis')
+    axes[1, 0].set_title('Injected mean')
+    residual_image = None
+    for column, (key, model, residual) in enumerate(zip(keys, models, residuals), start=1):
+        axes[0, column].imshow(model, origin='lower', vmin=lower, vmax=upper, cmap='viridis')
+        axes[0, column].set_title('Variable count' if key == 'variable' else f'Fixed count {key[-1]}')
+        residual_image = axes[1, column].imshow(residual, origin='lower', vmin=-residual_limit,
+                                               vmax=residual_limit, cmap='coolwarm')
+        axes[1, column].set_title('Data - model')
+    for axis in axes.flat:
+        axis.grid(False)
+        axis.title.set_fontsize(10.)
+        axis.tick_params(labelsize=10.)
+    for axis in axes[1, :]:
+        axis.set_xlabel('x [pixel]', fontsize=10.)
+    for axis in axes[:, 0]:
+        axis.set_ylabel('y [pixel]', fontsize=10.)
+    count_bar = figure.colorbar(reference, cax=figure.add_subplot(grid[0, 5]))
+    count_bar.set_label('Counts', fontsize=10.)
+    count_bar.ax.tick_params(labelsize=10.)
+    residual_bar = figure.colorbar(residual_image, cax=figure.add_subplot(grid[1, 5]))
+    residual_bar.set_label('Residual [count]', fontsize=10.)
+    residual_bar.ax.tick_params(labelsize=10.)
+    return figure
+
+
 def marginalized_background_log_likelihood(observed, signals):
     residual = np.asarray(observed).ravel() - np.asarray(signals)
     mean = residual.mean(axis=-1)
@@ -369,8 +489,8 @@ def marginalized_background_log_likelihood(observed, signals):
     lower, upper = BACKGROUND_BOUNDS
     probability = ndtr((upper - mean) / scale) - ndtr((lower - mean) / scale)
     with np.errstate(divide="ignore"):
-        return (-0.5 * np.sum((centered / PIXEL_NOISE) ** 2, axis=-1)
-                + np.log(probability) + np.log(np.sqrt(2.0 * np.pi) * scale / (upper - lower)))
+        return (-0.5 * sum_squared_normalized_residuals(centered, PIXEL_NOISE, axis=-1)
+                + np.log(probability) + np.log(standard_gaussian_integral(use_numpy=True) * scale / (upper - lower)))
 
 
 def reference_count_probabilities(observed, grid_size=101, source_pixels=None):
@@ -403,7 +523,7 @@ def reference_count_probabilities(observed, grid_size=101, source_pixels=None):
         probability = ndtr((BACKGROUND_BOUNDS[1] - mean) / scale) - ndtr((BACKGROUND_BOUNDS[0] - mean) / scale)
         with np.errstate(divide="ignore"):
             return (-0.5 * (residual_square - residual_sum**2 / pixel_count) / PIXEL_NOISE**2
-                    + np.log(probability) + np.log(np.sqrt(2.0 * np.pi) * scale / np.diff(BACKGROUND_BOUNDS)[0]))
+                    + np.log(probability) + np.log(standard_gaussian_integral(use_numpy=True) * scale / np.diff(BACKGROUND_BOUNDS)[0]))
 
     evidence = [float(integrated(0, 0, 0.0, 0.0))]
     single = [integrated(index, index, flux, 0.0) for index in range(templates.shape[1])]
@@ -416,7 +536,7 @@ def reference_count_probabilities(observed, grid_size=101, source_pixels=None):
             pairs.append(logsumexp(likelihood + log_weights[:, None] + log_weights[None, :]) + np.log(multiplicity))
     evidence.append(float(logsumexp(pairs) - 2.0 * np.log(templates.shape[1])))
     log_probability = np.asarray(evidence) - gammaln(np.arange(3) + 1)
-    return np.exp(log_probability - logsumexp(log_probability))
+    return normalized_log_weights(log_probability)
 
 
 def training_pairs(sample_count, seed, source_pixels=None):
@@ -461,8 +581,7 @@ def compare_image(observed, network, *, number_steps=12000, chains=2, seed=0, ca
     selection = PointSourceSelection(network, templates.shape[1])
 
     def likelihood(base, catalog):
-        residual = observations - base[0] - source_image(catalog, templates)
-        return -0.5 * float(np.sum((residual / PIXEL_NOISE) ** 2))
+        return catalog_image_log_likelihood(observations, base[0], catalog, templates)
 
     def features(base, catalog):
         return image_features(observations - base[0] - source_image(catalog, templates), templates)
@@ -519,11 +638,11 @@ def compare_image(observed, network, *, number_steps=12000, chains=2, seed=0, ca
             records.append({
                 "method": method, "chain": chain, "seed": seed + chain,
                 "seconds": seconds, "count_ess": count_ess, "log_posterior_ess": posterior_ess,
-                "count_probability": (np.bincount(count, minlength=3) / count.size).tolist(),
+                "count_probability": catalog_count_probabilities(count, minlength=3).tolist(),
                 "acceptance_counts": {name: int(value) for name, value in result["acceptance_counts"].items()},
             })
         counts = np.concatenate(samples)
-        probability = np.bincount(counts, minlength=3) / counts.size
+        probability = catalog_count_probabilities(counts, minlength=3)
         records.append({
             "method": method, "combined_count_probability": probability.tolist(),
             "total_variation_from_reference": 0.5 * float(np.abs(probability - reference).sum()),
@@ -637,7 +756,7 @@ def run(arguments):
         if output.exists():
             raise FileExistsError(f"Refusing to overwrite {output}.")
     source_files = (Path(__file__), Path(__file__).resolve().parents[2] / "pcat" / "transdimensional.py")
-    source_hashes = {source.name: hashlib.sha256(source.read_bytes()).hexdigest() for source in source_files}
+    source_hashes = {source.name: file_sha256(source) for source in source_files}
     position_grid = getattr(arguments, "position_grid", 0)
     if position_grid:
         offset = (IMAGE_SHAPE[0] - position_grid) // 2
@@ -692,7 +811,7 @@ def run(arguments):
     finally:
         torch.set_num_threads(previous_threads)
     for source in source_files:
-        if hashlib.sha256(source.read_bytes()).hexdigest() != source_hashes[source.name]:
+        if file_sha256(source) != source_hashes[source.name]:
             raise RuntimeError("Benchmark source changed during execution; refusing to publish results.")
     result = {
         "run_id": arguments.run_id, "problem": "point-source detection in a finite image",
@@ -772,6 +891,9 @@ def plot_results(result, arrays, output, typefileplot="png"):
     handles, labels = axes[1, 0].get_legend_handles_labels()
     names = {"Numerical reference": "Reference", "Prior": "Prior", "Neural": "Source network", "Catalog": "Catalog network"}
     figure.legend(handles, [names[label] for label in labels], loc="outside lower center", ncol=2, frameon=True)
+    from pcat.paths import prefix_visual_filename
+
+    output = prefix_visual_filename(output)
     print(f"Writing to {output}...")
     save_figure(figure, output, typefileplot, dpi=300, font_size=12)
     plt.close(figure)
@@ -841,6 +963,9 @@ def plot_replicated_results(result, arrays, output, typefileplot="png"):
         loc="outside lower center", ncol=len(ordered_labels), fontsize=12,
         frameon=True, fancybox=True, framealpha=1.0, edgecolor="black",
     )
+    from pcat.paths import prefix_visual_filename
+
+    output = prefix_visual_filename(output)
     print(f"Writing to {output}...")
     save_figure(figure, output, typefileplot, dpi=300, font_size=12)
     plt.close(figure)
@@ -882,6 +1007,9 @@ def plot_efficiency(result, output, typefileplot="png"):
     axes[1].set_ylim(bottom=-0.001)
     for axis in axes:
         axis.grid(False)
+    from pcat.paths import prefix_visual_filename
+
+    output = prefix_visual_filename(output)
     print(f"Writing to {output}...")
     save_figure(figure, output, typefileplot, dpi=300, font_size=12)
     plt.close(figure)
@@ -889,7 +1017,7 @@ def plot_efficiency(result, output, typefileplot="png"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-id", default="point_sources_" + datetime.now(ZoneInfo("America/Chicago")).strftime("%Y%m%d_%H%M%S"))
+    parser.add_argument("--run-id", default="point_sources_" + local_second_timestamp(zone=ZoneInfo("America/Chicago")))
     parser.add_argument("--training-samples", type=int, default=3000)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--complete-catalog", action="store_true")

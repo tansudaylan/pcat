@@ -16,6 +16,42 @@ from pcat.roman_lens import (
 )
 
 
+@pytest.mark.parametrize('radius', [0., 0.6, -0.6, np.float32(0.6)])
+@pytest.mark.parametrize('count', [0, 1, 7, 12])
+def test_candidate_positions_reuse_circular_position(radius, count, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.roman_lens as roman_lens
+    from tdpy.dynamics import circular_position
+
+    assert roman_lens.circular_position is circular_position
+    shared = Mock(wraps=circular_position)
+    monkeypatch.setattr(roman_lens, 'circular_position', shared)
+    angle = np.linspace(0.0, 2.0 * np.pi, count, endpoint=False)
+    expected = np.column_stack((radius * np.cos(angle), radius * np.sin(angle)))
+    actual = roman_lens.candidate_positions(radius, count)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == expected.dtype
+    assert actual.shape == (count, 2)
+    assert shared.call_args.args[0] is radius
+    np.testing.assert_array_equal(shared.call_args.args[1], angle)
+    shared.assert_called_once()
+
+
+@pytest.mark.parametrize('parameters', [
+    (1.25206314, -0.10124299, 0.47754056),
+    (0.90013761, 0.05964050, -0.04077969),
+])
+def test_roman_animation_model_contains_lensed_source_and_sky_only(parameters):
+    config = RomanLensConfig()
+    lens = render_lens(config, *parameters, 0.09, 0.8, 0.35)
+    counts = render_lens_counts(config, np.asarray(parameters), 0.09, 0.8, 0.35)
+
+    np.testing.assert_array_equal(counts, lens + config.background)
+    assert config.background == 30.0
+    assert lens.max() > 100.0
+    assert lens[15, 15] < 1e-8
+
+
 def test_lens_image_pipeline_writes_fit_and_parameter_visuals(tmp_path, monkeypatch):
     from pcat import main
 
@@ -97,6 +133,500 @@ def test_simulated_roman_source_produces_bright_einstein_arc():
     assert image[(radius > 0.8) & (radius < 1.2)].mean() > 3 * image[radius < 0.2].mean()
 
 
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('lensed', [False, True])
+@pytest.mark.parametrize('empty', [False, True])
+def test_source_plane_catalog_reuses_squared_distance_gaussian(dtype, lensed, empty, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.roman_lens as roman_lens
+    from tdpy.numerics import gaussian_from_squared_distance, has_masked_or_complex_values
+
+    config = RomanLensConfig(number_side=18, pixel_scale=0.1, psf_fwhm=0.2, subpixel_sampling=2)
+    sources = np.array([[0.08, -0.03, 30.0], [-0.12, 0.06, 50.0]], dtype=dtype)
+    if empty:
+        sources = sources[:0]
+    original = sources.copy()
+    lens_radius = 0.8 if lensed else 0.0
+    assert roman_lens.gaussian_from_squared_distance is gaussian_from_squared_distance
+    monkeypatch.setattr(roman_lens, 'has_masked_or_complex_values',
+                        lambda value: np.ma.is_masked(value) or np.iscomplexobj(value))
+    monkeypatch.setattr(roman_lens, 'gaussian_from_squared_distance',
+                        lambda distance_squared, width: np.exp(-0.5 * distance_squared / width**2))
+    expected = roman_lens.render_source_plane_catalog(config, lens_radius, sources, dtype(0.12))
+    shared = Mock(wraps=gaussian_from_squared_distance)
+    shared_validation = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setattr(roman_lens, 'gaussian_from_squared_distance', shared)
+    monkeypatch.setattr(roman_lens, 'has_masked_or_complex_values', shared_validation)
+
+    actual = roman_lens.render_source_plane_catalog(config, lens_radius, sources, dtype(0.12))
+
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == expected.dtype
+    assert shared.call_count == len(sources)
+    assert len(shared_validation.call_args_list) == 4
+    assert shared_validation.call_args_list[0].args[0] is sources
+    assert shared_validation.call_args_list[1].args[0] is None
+    assert shared_validation.call_args_list[2].args[0] == lens_radius
+    assert shared_validation.call_args_list[3].args[0] == dtype(0.12)
+    assert all(call.args[1] == dtype(0.12) for call in shared.call_args_list)
+    np.testing.assert_array_equal(sources, original)
+
+
+def test_source_plane_catalog_lensing_is_linear_and_preserves_input():
+    from scipy.ndimage import gaussian_filter
+    from pcat.roman_lens import coordinate_grid, render_source_plane_catalog
+
+    config = RomanLensConfig(number_side=18, pixel_scale=0.1, psf_fwhm=0.2, subpixel_sampling=2)
+    sources = np.array([[0.08, -0.03, 30.0], [-0.12, 0.06, 50.0]])
+    original = sources.copy()
+    image = render_source_plane_catalog(config, 0.0, sources, source_sigma=0.12)
+    individual = sum(render_source_plane_catalog(config, 0.0, row[None, :], source_sigma=0.12)
+                     for row in sources)
+    x_grid, y_grid = coordinate_grid(config, config.subpixel_sampling)
+    expected = sum(flux * np.exp(-0.5 * ((x_grid - xpos)**2 + (y_grid - ypos)**2) / 0.12**2)
+                   / (2 * np.pi * 0.12**2) for xpos, ypos, flux in sources)
+    expected = expected.reshape(18, 2, 18, 2).mean(axis=(1, 3)) * config.pixel_scale**2
+    expected = gaussian_filter(expected, config.psf_fwhm / (2.355 * config.pixel_scale), mode='constant')
+    np.testing.assert_allclose(image, expected, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(image, individual, rtol=1e-14, atol=1e-14)
+    np.testing.assert_array_equal(sources, original)
+    np.testing.assert_array_equal(render_source_plane_catalog(config, 0.0, np.empty((0, 3)), 0.12),
+                                  np.zeros((18, 18)))
+
+
+def test_source_plane_catalog_produces_lensed_ring():
+    from pcat.roman_lens import render_source_plane_catalog
+
+    config = RomanLensConfig(number_side=32, pixel_scale=0.08, psf_fwhm=0.0, subpixel_sampling=2)
+    source = np.array([[0.0, 0.0, 100.0]])
+    lensed = render_source_plane_catalog(config, 0.8, source, 0.1)
+    unlensed = render_source_plane_catalog(config, 0.0, source, 0.1)
+    row, column = np.indices(lensed.shape)
+    radius = np.hypot(row - 15.5, column - 15.5) * config.pixel_scale
+    assert lensed[(radius > 0.7) & (radius < 0.9)].mean() > 10 * lensed[radius < 0.2].mean()
+    assert lensed.sum() > unlensed.sum()
+
+
+@pytest.mark.parametrize('bad_sources', [
+    np.array([[0.0, 0.0, -1.0]]), np.array([[0.0, np.nan, 1.0]]),
+    np.ma.array([[0.0, 0.0, 1.0]], mask=[[False, True, False]]),
+    np.array([[0.0, 0.0, 1.0 + 0j]]),
+])
+def test_source_plane_catalog_rejects_invalid_components(bad_sources, monkeypatch):
+    from unittest.mock import Mock
+    from tdpy.numerics import has_masked_or_complex_values
+    from pcat import roman_lens
+
+    shared = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setattr(roman_lens, 'has_masked_or_complex_values', shared)
+    with pytest.raises(ValueError):
+        roman_lens.render_source_plane_catalog(RomanLensConfig(number_side=16, subpixel_sampling=2), 0.8, bad_sources, 0.1)
+    assert shared.call_args_list[0].args[0] is bad_sources
+    assert shared.call_count == (1 if has_masked_or_complex_values(bad_sources) else 4)
+
+
+@pytest.mark.parametrize('field', ['source_components', 'subhalo_components', 'einstein_radius', 'source_sigma'])
+@pytest.mark.parametrize('invalid_kind', ['masked', 'complex'])
+def test_source_plane_catalog_checks_each_input_in_order(field, invalid_kind, monkeypatch):
+    from unittest.mock import Mock
+    from tdpy.numerics import has_masked_or_complex_values
+    from pcat import roman_lens
+
+    values = {'source_components': np.array([[0., 0., 1.]]),
+              'subhalo_components': np.array([[0., 0., 0.1]]),
+              'einstein_radius': np.array(0.8), 'source_sigma': np.array(0.1)}
+    values[field] = (np.ma.array(values[field], mask=True) if invalid_kind == 'masked'
+                     else values[field].astype(complex))
+    shared = Mock(wraps=has_masked_or_complex_values)
+    monkeypatch.setattr(roman_lens, 'has_masked_or_complex_values', shared)
+    with pytest.raises(ValueError, match='unmasked and real'):
+        roman_lens.render_source_plane_catalog(
+            RomanLensConfig(number_side=16, subpixel_sampling=2), values['einstein_radius'],
+            values['source_components'], values['source_sigma'], subhalo_components=values['subhalo_components'])
+    checked = list(values.values())[:list(values).index(field) + 1]
+    assert len(shared.call_args_list) == len(checked)
+    assert all(call.args[0] is value for call, value in zip(shared.call_args_list, checked))
+
+
+@pytest.mark.parametrize('function_name', ['run_source_plane_catalog', 'run_joint_source_subhalo'])
+def test_hst_catalog_likelihood_reuses_poisson_kernel(function_name, monkeypatch):
+    from unittest.mock import Mock
+    from examples.simulated_hst_strong_lens import simulated_hst_strong_lens as example
+    import tdpy.statistics as statistics
+
+    function = getattr(example, function_name)
+    original = statistics.positive_rate_poisson_log_kernel
+    monkeypatch.setattr(statistics, 'positive_rate_poisson_log_kernel',
+                        lambda observed, rate: observed * np.log(rate) - rate)
+    expected = function(seed=31, number_steps=60)
+    shared = Mock(wraps=original)
+    monkeypatch.setattr(statistics, 'positive_rate_poisson_log_kernel', shared)
+    actual = function(seed=31, number_steps=60)
+    for key in ('observed_counts', 'true_model'):
+        np.testing.assert_array_equal(actual[key], expected[key])
+    for key in ('component_counts', 'count_trace', 'base_samples', 'log_posterior'):
+        np.testing.assert_array_equal(actual['posterior'][key], expected['posterior'][key])
+    for actual_catalog, expected_catalog in zip(actual['posterior']['catalog_samples'],
+                                                expected['posterior']['catalog_samples'], strict=True):
+        np.testing.assert_array_equal(actual_catalog, expected_catalog)
+    assert actual['posterior']['proposal_counts'] == expected['posterior']['proposal_counts']
+    assert actual['posterior']['acceptance_counts'] == expected['posterior']['acceptance_counts']
+    assert shared.call_count > 0
+    assert all(np.all(call.args[1] > 0) for call in shared.call_args_list)
+
+
+def test_synthetic_source_plane_catalog_runs_pcat_deterministically():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_source_plane_catalog
+
+    first = run_source_plane_catalog(seed=31, number_steps=500)
+    repeated = run_source_plane_catalog(seed=31, number_steps=500)
+    np.testing.assert_array_equal(first['observed_counts'], repeated['observed_counts'])
+    np.testing.assert_array_equal(first['posterior']['component_counts'], repeated['posterior']['component_counts'])
+    assert first['observed_counts'].shape == (18, 18)
+    assert first['true_sources'].shape == (2, 3)
+    assert len(first['posterior']['catalog_samples']) == 400
+    assert set(first['posterior']['proposal_counts']) == {'within', 'birth', 'death'}
+    assert np.isfinite(first['posterior']['log_posterior']).all()
+
+
+def test_source_plane_sampler_seed_does_not_change_synthetic_observation():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_source_plane_catalog
+
+    first = run_source_plane_catalog(seed=31, sampler_seed=1, number_steps=500)
+    second = run_source_plane_catalog(seed=31, sampler_seed=2, number_steps=500)
+    np.testing.assert_array_equal(first['observed_counts'], second['observed_counts'])
+    assert not np.array_equal(first['posterior']['count_trace'], second['posterior']['count_trace'])
+
+
+def test_joint_source_subhalo_example_runs_native_catalog_sampler():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_joint_source_subhalo
+    from pcat.roman_lens import render_source_plane_catalog
+
+    result = run_joint_source_subhalo(seed=31, number_steps=250)
+    expected = render_source_plane_catalog(
+        result['config'], result['lens_radius'], result['true_sources'], result['source_sigma'],
+        subhalo_components=result['true_subhalos'],
+    ) + result['background']
+    np.testing.assert_array_equal(result['true_model'], expected)
+    np.testing.assert_array_equal(result['observed_counts'], np.random.default_rng(31).poisson(expected))
+    assert result['true_sources'].shape == (2, 3)
+    assert result['true_subhalos'].shape == (1, 3)
+    assert len(result['posterior']['catalog_samples']) == 200
+    assert np.isfinite(result['posterior']['log_posterior']).all()
+    assert all(catalog.shape[1] == 4 for catalog in result['posterior']['catalog_samples'])
+    assert all(np.all((catalog[:, 0] >= 0) & (catalog[:, 0] <= 2))
+               for catalog in result['posterior']['catalog_samples'])
+
+
+def test_joint_catalog_maps_source_and_subhalo_parameters_without_mutation():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import joint_catalog_components
+
+    catalog = np.array([[0.5, 0.1, -0.2, 0.0], [1.5, 0.3, -0.1, 1.0],
+                        [0.2, -0.1, 0.2, 1.0]])
+    original = catalog.copy()
+    sources, subhalos = joint_catalog_components(catalog)
+    np.testing.assert_allclose(sources, [[0.1, -0.2, 10.], [-0.1, 0.2, 100.]])
+    np.testing.assert_allclose(subhalos, [[0.3, -0.1, 0.15]])
+    np.testing.assert_array_equal(catalog, original)
+    empty_sources, empty_subhalos = joint_catalog_components(np.empty((0, 4)))
+    assert empty_sources.shape == empty_subhalos.shape == (0, 3)
+
+
+def test_joint_sampler_likelihood_uses_both_populations(monkeypatch):
+    import pcat.transdimensional as sampler
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_joint_source_subhalo
+    from pcat.roman_lens import render_source_plane_catalog
+
+    captured = {}
+
+    def capture_likelihood(likelihood, base_bounds, component_bounds, **kwargs):
+        captured.update(likelihood=likelihood, base_bounds=base_bounds, component_bounds=component_bounds,
+                        options=kwargs)
+        return {'catalog_samples': []}
+
+    monkeypatch.setattr(sampler, 'sample_catalog', capture_likelihood)
+    result = run_joint_source_subhalo(seed=31, number_steps=250)
+    catalog = np.array([[0.5, 0.1, -0.2, 0.5], [1.5, 0.3, -0.1, 0.5]])
+    original = catalog.copy()
+    model = render_source_plane_catalog(
+        result['config'], result['lens_radius'], [[0.1, -0.2, 55.]], result['source_sigma'],
+        subhalo_components=[[0.3, -0.1, 0.0775]],
+    ) + 2.
+    expected = np.sum(result['observed_counts'] * np.log(model) - model)
+    assert captured['likelihood'](np.array([2.]), catalog) == pytest.approx(expected)
+    assert captured['base_bounds'] == [[0.5, 4.0]]
+    assert captured['component_bounds'] == [[0., 2.], [-0.4, 0.4], [-0.4, 0.4], [0., 1.]]
+    assert captured['options']['maximum_components'] == 4
+    assert captured['options']['count_prior_mean'] == 2.
+    np.testing.assert_array_equal(catalog, original)
+
+
+@pytest.mark.parametrize('catalog', [
+    [[2., 0., 0., .5]], [[-0.1, 0., 0., .5]], [[0.5, 0., 0., 1.1]],
+    [[0.5, np.nan, 0., .5]], [[0.5, 0., 0.]],
+    np.ma.array([[0.5, 0., 0., .5]], mask=[[False, True, False, False]]),
+    np.array([[0.5, 0., 0., .5]], dtype=complex),
+])
+def test_joint_catalog_rejects_invalid_rows(catalog, monkeypatch):
+    from unittest.mock import Mock
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import joint_catalog_components
+    from tdpy import numerics
+
+    shared = Mock(wraps=numerics.has_masked_or_complex_values)
+    monkeypatch.setattr(numerics, 'has_masked_or_complex_values', shared)
+    with pytest.raises(ValueError, match='Joint catalog'):
+        joint_catalog_components(catalog)
+    assert shared.call_args.args[0] is catalog
+    shared.assert_called_once()
+
+
+def test_joint_source_subhalo_sampler_seed_keeps_observations_fixed():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_joint_source_subhalo
+
+    first = run_joint_source_subhalo(seed=31, sampler_seed=1, number_steps=250)
+    second = run_joint_source_subhalo(seed=31, sampler_seed=2, number_steps=250)
+    np.testing.assert_array_equal(first['observed_counts'], second['observed_counts'])
+    assert not np.array_equal(first['posterior']['count_trace'], second['posterior']['count_trace'])
+
+
+def test_joint_source_subhalo_chains_report_shared_data_and_aggregate_statistics():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_joint_source_subhalo_chains
+    from pcat.diagnostics import gelman_rubin
+
+    result = run_joint_source_subhalo_chains(seed=31, sampler_seeds=(1, 2), number_steps=250)
+    assert result['sampler_seeds'] == (1, 2)
+    assert len(result['chains']) == 2
+    np.testing.assert_array_equal(result['chains'][0]['observed_counts'], result['chains'][1]['observed_counts'])
+    for index, fit in enumerate(result['chains']):
+        catalogs = fit['posterior']['catalog_samples']
+        np.testing.assert_array_equal(result['source_counts'][:, index],
+                                      [np.count_nonzero(catalog[:, 0] < 1) for catalog in catalogs])
+        np.testing.assert_array_equal(result['subhalo_counts'][:, index],
+                                      [np.count_nonzero(catalog[:, 0] >= 1) for catalog in catalogs])
+        np.testing.assert_allclose(result['source_flux'][:, index],
+                                   [np.sum(10. + 90. * catalog[catalog[:, 0] < 1, 3]) for catalog in catalogs])
+        np.testing.assert_allclose(result['subhalo_strength'][:, index],
+                                   [np.sum(.005 + .145 * catalog[catalog[:, 0] >= 1, 3]) for catalog in catalogs])
+        np.testing.assert_array_equal(result['background'][:, index], fit['posterior']['base_samples'][:, 0])
+    for name in ('source_counts', 'subhalo_counts', 'source_flux', 'subhalo_strength', 'background'):
+        np.testing.assert_equal(result['rhat'][name], gelman_rubin(result[name]))
+
+
+@pytest.mark.parametrize('seeds', [(), (1,), (1, 1), (False, 1), (-1, 2)])
+def test_joint_source_subhalo_chains_reject_invalid_seeds_before_sampling(seeds, monkeypatch):
+    from examples.simulated_hst_strong_lens import simulated_hst_strong_lens as example
+
+    monkeypatch.setattr(example, 'run_joint_source_subhalo', lambda **kwargs: pytest.fail('Sampling started'))
+    with pytest.raises(ValueError, match='sampler_seeds'):
+        example.run_joint_source_subhalo_chains(sampler_seeds=seeds)
+
+
+def test_joint_source_subhalo_notebook_runs_in_fresh_kernel(tmp_path):
+    import sys
+    from pathlib import Path
+    from jupyter_client import KernelManager
+    from jupyter_client.kernelspec import KernelSpec
+
+    nbformat = pytest.importorskip('nbformat')
+    nbclient = pytest.importorskip('nbclient')
+    path = (Path(__file__).resolve().parents[1] / 'examples' / 'simulated_hst_strong_lens'
+            / 'simulated_hst_strong_lens.ipynb')
+    original = path.read_bytes()
+    notebook = nbformat.reads(original.decode('utf-8'), as_version=4)
+    nbformat.validate(notebook)
+    for cell in notebook.cells:
+        assert cell.metadata['id'] == cell.id
+        assert cell.metadata['language'] == ('python' if cell.cell_type == 'code' else 'markdown')
+    cell, = [cell for cell in notebook.cells if cell.source.startswith('run_joint_catalog = False')]
+    assert not cell.outputs
+    source = cell.source.replace('run_joint_catalog = False', 'run_joint_catalog = True')
+    source = source.replace('number_steps=120000', 'number_steps=250')
+    source += '''
+import numpy as np
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from pcat.diagnostics import gelman_rubin
+assert source_counts.shape == subhalo_counts.shape == (200, 4)
+for index, chain in enumerate(fits):
+    np.testing.assert_array_equal(source_counts[:, index],
+        [np.count_nonzero(catalog[:, 0] < 1) for catalog in chain['posterior']['catalog_samples']])
+    np.testing.assert_array_equal(subhalo_counts[:, index],
+        [np.count_nonzero(catalog[:, 0] >= 1) for catalog in chain['posterior']['catalog_samples']])
+np.testing.assert_equal(source_rhat, gelman_rubin(source_counts))
+np.testing.assert_equal(subhalo_rhat, gelman_rubin(subhalo_counts))
+for name in ('source_counts', 'subhalo_counts', 'source_flux', 'subhalo_strength', 'background'):
+    np.testing.assert_equal(comparison['rhat'][name], gelman_rubin(comparison[name]))
+np.testing.assert_array_equal(axes[0, 0].images[0].get_array(), fit['observed_counts'])
+np.testing.assert_array_equal(axes[0, 1].images[0].get_array(), model)
+for axis, counts in ((axes[1, 0], source_counts), (axes[1, 1], subhalo_counts)):
+    assert ':' not in axis.get_title()
+    for index, line in enumerate(axis.lines[:4]):
+        np.testing.assert_array_equal(line.get_ydata(), np.bincount(counts[:, index], minlength=5) / counts.shape[0])
+canvas = FigureCanvasAgg(figure)
+canvas.draw()
+legend = figure.legends[0].get_window_extent(canvas.get_renderer())
+for axis in axes.flat:
+    assert not legend.overlaps(axis.get_tightbbox(canvas.get_renderer()))
+for axis in axes[1]:
+    for left, right in zip(axis.lines[:3], axis.lines[1:4]):
+        left_x = axis.transData.transform((left.get_xdata()[0], 0))[0]
+        right_x = axis.transData.transform((right.get_xdata()[0], 0))[0]
+        minimum = (left.get_markersize() + right.get_markersize()) * figure.dpi / 144.
+        assert right_x - left_x > minimum
+'''
+    scratch = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell(source)])
+    manager = KernelManager(kernel_name='python3')
+    manager._kernel_spec = KernelSpec(argv=[sys.executable, '-m', 'ipykernel_launcher', '-f', '{connection_file}'],
+                                      display_name='Test Python', language='python')
+    nbclient.NotebookClient(scratch, km=manager, timeout=120,
+                            resources={'metadata': {'path': str(tmp_path)}}).execute()
+    assert sum('image/png' in output.get('data', {}) for output in scratch.cells[0].outputs) == 1
+    assert path.read_bytes() == original
+
+
+def test_source_plane_chains_share_data_and_report_count_changes():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_source_plane_chains
+    from pcat.diagnostics import gelman_rubin
+
+    result = run_source_plane_chains(seed=31, sampler_seeds=(31, 32), number_steps=500)
+    assert len(result['chains']) == 2
+    np.testing.assert_array_equal(result['chains'][0]['observed_counts'], result['chains'][1]['observed_counts'])
+    for chain, changes in zip(result['chains'], result['count_changes']):
+        assert changes == np.count_nonzero(np.diff(chain['posterior']['component_counts']))
+    counts = np.column_stack([chain['posterior']['component_counts'] for chain in result['chains']])
+    np.testing.assert_equal(result['count_rhat'], gelman_rubin(counts))
+
+
+@pytest.mark.parametrize('seeds', [(), (1,), (1, 1), (False, 1), (-1, 2)])
+def test_source_plane_chains_reject_invalid_seeds_before_sampling(seeds, monkeypatch):
+    from examples.simulated_hst_strong_lens import simulated_hst_strong_lens as example
+
+    monkeypatch.setattr(example, 'run_source_plane_catalog', lambda **kwargs: pytest.fail('sampling was reached'))
+    with pytest.raises(ValueError, match='sampler_seeds'):
+        example.run_source_plane_chains(sampler_seeds=seeds)
+
+
+@pytest.mark.parametrize('grid_size', [1, 3, 5])
+def test_source_plane_birth_proposal_reuses_midpoints(grid_size, monkeypatch):
+    from unittest.mock import Mock
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import source_plane_birth_proposal
+    from tdpy import numerics
+
+    config = RomanLensConfig(number_side=8, pixel_scale=0.1, psf_fwhm=0.15, subpixel_sampling=2)
+    observed = np.full((8, 8), 2.)
+    original = observed.copy()
+    midpoint = numerics.arithmetic_midpoint
+    monkeypatch.setattr(numerics, 'arithmetic_midpoint', lambda lower, upper, *, divide: (lower + upper) / 2)
+    old_draw, old_density = source_plane_birth_proposal(config, 0.25, 0.08, observed, grid_size=grid_size)
+    shared = Mock(wraps=midpoint)
+    monkeypatch.setattr(numerics, 'arithmetic_midpoint', shared)
+    draw, log_density = source_plane_birth_proposal(config, 0.25, 0.08, observed, grid_size=grid_size)
+    edges = np.linspace(-0.25, 0.25, grid_size + 1)
+    shared.assert_called_once()
+    np.testing.assert_array_equal(shared.call_args.args[0], edges[:-1])
+    np.testing.assert_array_equal(shared.call_args.args[1], edges[1:])
+    assert shared.call_args.kwargs == {'divide': True}
+    old_rng, rng = np.random.default_rng(42), np.random.default_rng(42)
+    base, catalog = np.array([2.]), np.empty((0, 3))
+    for _ in range(10):
+        expected = old_draw(base, catalog, old_rng)
+        actual = draw(base, catalog, rng)
+        np.testing.assert_array_equal(actual, expected)
+        assert log_density(base, catalog, actual) == old_density(base, catalog, expected)
+    assert rng.random() == old_rng.random()
+    np.testing.assert_array_equal(observed, original)
+
+
+def test_source_plane_birth_proposal_has_normalized_matching_density():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import source_plane_birth_proposal
+
+    config = RomanLensConfig(number_side=18, pixel_scale=0.1, psf_fwhm=0.15, subpixel_sampling=2)
+    observed = np.full((18, 18), 2)
+    draw, log_density = source_plane_birth_proposal(config, 0.6, 0.08, observed, grid_size=5)
+    base = np.array([2.0])
+    catalog = np.empty((0, 3))
+    edges = np.linspace(-0.25, 0.25, 6)
+    midpoint = (edges[:-1] + edges[1:]) / 2
+    cell_volume = (edges[1] - edges[0])**2 * 90.0
+    integral = sum(np.exp(log_density(base, catalog, np.array([xpos, ypos, 55.0]))) * cell_volume
+                   for ypos in midpoint for xpos in midpoint)
+    assert integral == pytest.approx(1.0, rel=1e-14)
+    generator = np.random.default_rng(42)
+    for _ in range(20):
+        proposal = draw(base, catalog, generator)
+        assert np.all(proposal >= [-0.25, -0.25, 10.0])
+        assert np.all(proposal <= [0.25, 0.25, 100.0])
+        assert np.isfinite(log_density(base, catalog, proposal))
+
+
+def test_source_plane_birth_proposal_preserves_known_count_prior():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import source_plane_birth_proposal
+    from pcat.transdimensional import sample_catalog
+
+    config = RomanLensConfig(number_side=8, pixel_scale=0.1, psf_fwhm=0.15, subpixel_sampling=2)
+    draw, log_density = source_plane_birth_proposal(config, 0.25, 0.08, np.full((8, 8), 2), grid_size=3)
+    result = sample_catalog(
+        lambda base, catalog: 0.0, [[1.9, 2.1]], [[-0.25, 0.25], [-0.25, 0.25], [10.0, 100.0]],
+        maximum_components=2, count_prior_mean=1.0, number_steps=30000, burn_steps=5000,
+        thinning=1, seed=7, initial_base=[2.0], draw_component=draw, log_component_density=log_density,
+    )
+    actual = np.bincount(result['component_counts'], minlength=3) / len(result['component_counts'])
+    np.testing.assert_allclose(actual, [0.4, 0.4, 0.2], atol=0.035, rtol=0.0)
+
+
+@pytest.mark.parametrize('bad_observed', [
+    np.ma.array(np.ones((8, 8)), mask=np.eye(8, dtype=bool)),
+    np.ones((8, 8), dtype=complex),
+])
+def test_source_plane_birth_proposal_rejects_masked_or_complex_data(bad_observed, monkeypatch):
+    from unittest.mock import Mock
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import source_plane_birth_proposal
+    from tdpy import numerics
+
+    shared = Mock(wraps=numerics.has_masked_or_complex_values)
+    monkeypatch.setattr(numerics, 'has_masked_or_complex_values', shared)
+    config = RomanLensConfig(number_side=8, pixel_scale=0.1, psf_fwhm=0.15, subpixel_sampling=2)
+    with pytest.raises(ValueError, match='unmasked real'):
+        source_plane_birth_proposal(config, 0.25, 0.08, bad_observed, grid_size=3)
+    assert shared.call_args.args[0] is bad_observed
+    shared.assert_called_once()
+
+
+def test_source_plane_guided_and_uniform_runs_use_same_synthetic_image():
+    from examples.simulated_hst_strong_lens.simulated_hst_strong_lens import run_source_plane_catalog
+
+    uniform = run_source_plane_catalog(seed=31, sampler_seed=31, number_steps=500)
+    guided = run_source_plane_catalog(seed=31, sampler_seed=31, number_steps=500, guided_births=True)
+    np.testing.assert_array_equal(uniform['observed_counts'], guided['observed_counts'])
+    assert guided['posterior']['proposal_counts']['birth'] > 0
+    assert np.isfinite(guided['posterior']['log_posterior']).all()
+
+
+@pytest.mark.parametrize('sampling', [1, 2])
+@pytest.mark.parametrize('elliptical_psf', [False, True])
+def test_render_lens_reuses_elliptical_gaussian_without_changing_image(sampling, elliptical_psf, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.roman_lens as roman_lens
+    from tdpy.gaussian import elliptical_gaussian_peak
+
+    config = RomanLensConfig(number_side=20, pixel_scale=0.1, psf_fwhm=0.2,
+                             psf_fwhm_minor=0.12 if elliptical_psf else None,
+                             psf_angle=0.4, subpixel_sampling=sampling)
+    parameters = (0.9, 0.06, -0.04, 0.12, 0.7, 0.35)
+    assert roman_lens.elliptical_gaussian_peak is elliptical_gaussian_peak
+    monkeypatch.setattr(roman_lens, 'elliptical_gaussian_peak',
+                        lambda xpos, ypos, width_x, width_y:
+                        np.exp(-0.5 * ((xpos / width_x)**2 + (ypos / width_y)**2)))
+    expected = render_lens(config, *parameters)
+    shared = Mock(wraps=elliptical_gaussian_peak)
+    monkeypatch.setattr(roman_lens, 'elliptical_gaussian_peak', shared)
+
+    actual = render_lens(config, *parameters)
+
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == expected.dtype
+    assert shared.call_count == (2 if elliptical_psf else 1)
+
+
 def test_elliptical_psf_render_preserves_flux_and_uses_orientation():
     circular_config = RomanLensConfig(
         number_side=64, pixel_scale=0.08, psf_fwhm=0.16, source_counts=1.0
@@ -116,6 +646,71 @@ def test_elliptical_psf_render_preserves_flux_and_uses_orientation():
 
     assert np.isclose(elliptical.sum(), circular.sum(), rtol=1e-3)
     assert not np.allclose(elliptical, circular)
+
+
+@pytest.mark.parametrize('masked_input', ['none', 'observed', 'variance'])
+@pytest.mark.parametrize('model_kind', ['finite', 'nonfinite', 'masked', 'nonfinite_excluded', 'masked_excluded'])
+def test_gaussian_lens_likelihood_reuses_paired_finite_mask(masked_input, model_kind, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.roman_lens as roman_lens
+    from tdpy.statistics import finite_pair_mask
+
+    observed = np.array([[10., 12., np.nan], [8., 4., 6.]])
+    variance = np.array([[4., 1., 2.], [0., np.inf, 9.]])
+    if masked_input == 'observed':
+        observed = np.ma.array(observed, mask=[[False, True, False], [False, False, False]])
+    elif masked_input == 'variance':
+        variance = np.ma.array(variance, mask=[[False, True, False], [False, False, False]])
+    model = np.array([[9., 10., 0.], [0., 0., 3.]])
+    if model_kind == 'nonfinite':
+        model[0, 0] = np.nan
+    elif model_kind == 'masked':
+        model = np.ma.array(model, mask=[[True, False, False], [False, False, False]])
+    elif model_kind == 'nonfinite_excluded':
+        model[0, 2] = np.nan
+    elif model_kind == 'masked_excluded':
+        model = np.ma.array(model, mask=[[False, False, True], [False, False, False]])
+    originals = [array.copy() for array in (observed, variance, model)]
+    valid = np.ma.filled(np.isfinite(observed) & np.isfinite(variance) & (variance > 0.0), False)
+    if model_kind in ('finite', 'nonfinite_excluded', 'masked_excluded'):
+        residual = observed - model
+        expected = float(-0.5 * np.sum(residual[valid]**2 / variance[valid] + np.log(variance[valid])))
+    else:
+        expected = -np.inf
+    state = SimpleNamespace(lens_config=None, lens_observed_image=observed, lens_variance=variance,
+                            lens_source_size=None, lens_source_axis_ratio=None, lens_source_angle=None)
+    monkeypatch.setattr(roman_lens, 'render_lens_counts', lambda *args: model)
+    assert roman_lens.finite_pair_mask is finite_pair_mask
+    shared = Mock(wraps=finite_pair_mask)
+    monkeypatch.setattr(roman_lens, 'finite_pair_mask', shared)
+
+    actual = roman_lens.gaussian_lens_log_likelihood(state, 'fitt', np.array([]))
+
+    assert actual == expected
+    shared.assert_called_once()
+    assert shared.call_args.args[0] is observed and shared.call_args.args[1] is variance
+    for array, original in zip((observed, variance, model), originals):
+        np.testing.assert_equal(array, original)
+        np.testing.assert_array_equal(np.ma.getmaskarray(array), np.ma.getmaskarray(original))
+
+
+@pytest.mark.parametrize('invalid', ['observed', 'variance', 'masked'])
+def test_gaussian_lens_likelihood_rejects_images_without_usable_pixels(invalid, monkeypatch):
+    import pcat.roman_lens as roman_lens
+
+    observed = np.ones((2, 2))
+    variance = np.ones((2, 2))
+    if invalid == 'observed':
+        observed[:] = np.nan
+    elif invalid == 'variance':
+        variance[:] = 0.
+    else:
+        observed = np.ma.masked_all((2, 2))
+    state = SimpleNamespace(lens_config=None, lens_observed_image=observed, lens_variance=variance,
+                            lens_source_size=None, lens_source_axis_ratio=None, lens_source_angle=None)
+    monkeypatch.setattr(roman_lens, 'render_lens_counts', lambda *args: np.ones((2, 2)))
+    with pytest.raises(ValueError, match='at least one usable pixel'):
+        roman_lens.gaussian_lens_log_likelihood(state, 'fitt', np.array([]))
 
 
 def test_gaussian_lens_likelihood_uses_variance_and_ignores_invalid_pixels():
@@ -170,6 +765,36 @@ def test_catalog_probability_preserves_penalties_amplitude_and_clipping(signal):
     assert fitted_amplitude == amplitude
 
 
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_catalog_probability_reuses_weighted_sums(dtype, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.roman_lens as lens
+    from tdpy.statistics import sum_of_products
+
+    data = np.array([[1., 4.], [3., 6.]], dtype=dtype)
+    macro = np.array([[1., 2.], [4., 5.]], dtype=dtype)
+    templates = np.array([[[0., 0.], [0., 0.]], [[1., .5], [.25, 2.]]], dtype=dtype)
+    variance = np.array([[1., 2.], [3., 4.]], dtype=dtype)
+    originals = [value.copy() for value in (data, macro, templates, variance)]
+    assert lens.sum_of_products is sum_of_products
+    monkeypatch.setattr(lens, 'sum_of_products', lambda first, second, *, axis: np.sum(first * second, axis=axis))
+    expected = lens.infer_catalog_probability(data, macro, templates, variance)
+    shared = Mock(wraps=sum_of_products)
+    monkeypatch.setattr(lens, 'sum_of_products', shared)
+    actual = lens.infer_catalog_probability(data, macro, templates, variance)
+    assert actual == expected
+    assert all(type(result) is type(reference) for result, reference in zip(actual, expected))
+    assert shared.call_count == 2
+    weighted_templates = templates / variance
+    np.testing.assert_array_equal(shared.call_args_list[0].args[0], templates)
+    np.testing.assert_array_equal(shared.call_args_list[1].args[0], data - macro)
+    for call in shared.call_args_list:
+        np.testing.assert_array_equal(call.args[1], weighted_templates)
+        assert call.kwargs == {'axis': (1, 2)}
+    for value, original in zip((data, macro, templates, variance), originals):
+        np.testing.assert_equal(value, original)
+
+
 def test_zero_information_template_has_finite_catalog_probability():
     data = np.ones((5, 5))
     templates = np.zeros((1, 5, 5))
@@ -182,6 +807,54 @@ def test_zero_information_template_has_finite_catalog_probability():
     assert probability < 0.5
     assert best_index == 0
     assert amplitude == 0.0
+
+
+@pytest.mark.parametrize('seed', [0, 814])
+def test_population_reuses_product_reductions_without_changing_results(seed, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.roman_lens as roman_lens
+    from tdpy.statistics import sum_of_products
+
+    config = RomanLensConfig(number_side=9, number_candidates=2, subpixel_sampling=2)
+    monkeypatch.setattr(roman_lens, 'sum_of_products',
+                        lambda first, second, *, axis: np.sum(first * second, axis=axis))
+    expected_records, expected_examples = roman_lens.simulate_population(4, seed=seed, config=config)
+    shared = Mock(wraps=sum_of_products)
+    monkeypatch.setattr(roman_lens, 'sum_of_products', shared)
+    actual_records, actual_examples = roman_lens.simulate_population(4, seed=seed, config=config)
+    assert actual_records == expected_records
+    assert actual_examples.keys() == expected_examples.keys()
+    for name in actual_examples:
+        np.testing.assert_array_equal(actual_examples[name], expected_examples[name])
+        assert actual_examples[name].dtype == expected_examples[name].dtype
+    assert shared.call_count == 8
+    assert all(call.kwargs == {'axis': (1, 2)} for call in shared.call_args_list)
+
+
+@pytest.mark.parametrize('seed', [0, 814])
+def test_population_reuses_variance_weighted_residual_sum(seed, monkeypatch):
+    from unittest.mock import Mock
+    import pcat.roman_lens as roman_lens
+    from tdpy.statistics import sum_squared_residuals_over_variance
+
+    assert roman_lens.sum_squared_residuals_over_variance is sum_squared_residuals_over_variance
+    config = RomanLensConfig(number_side=9, number_candidates=2, subpixel_sampling=2)
+    monkeypatch.setattr(roman_lens, 'sum_squared_residuals_over_variance',
+                        lambda residual, variance: np.sum(residual ** 2 / variance))
+    expected_records, expected_examples = roman_lens.simulate_population(4, seed=seed, config=config)
+    shared = Mock(wraps=sum_squared_residuals_over_variance)
+    monkeypatch.setattr(roman_lens, 'sum_squared_residuals_over_variance', shared)
+    actual_records, actual_examples = roman_lens.simulate_population(4, seed=seed, config=config)
+    assert actual_records == expected_records
+    assert actual_examples.keys() == expected_examples.keys()
+    for name in actual_examples:
+        np.testing.assert_array_equal(actual_examples[name], expected_examples[name])
+        assert actual_examples[name].dtype == expected_examples[name].dtype
+    assert shared.call_count == 4
+    for call in shared.call_args_list:
+        assert not call.kwargs
+        assert call.args[0].shape == call.args[1].shape == (9, 9)
+        assert np.all(call.args[1] > 0)
 
 
 def test_population_records_generated_scene_diagnostics():

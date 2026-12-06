@@ -8,7 +8,6 @@ from tdpy.cli import add_smoke_argument
 from tdpy.verbosity import print
 
 import os
-import hashlib
 import importlib.util
 from itertools import count
 import runpy
@@ -18,6 +17,9 @@ from pathlib import Path
 import matplotlib as mpl
 
 from tdpy.plotting import configure_plot_style
+from tdpy.serialization import sha256_bytes
+from tdpy.statistics import count_residual, has_nonpositive_adjacent_difference
+from .paths import prefix_visual_filename
 
 from . import main as pcat_main
 
@@ -65,13 +67,16 @@ def write_time_series_fits(input_directory: Path, bin_edges, observed_counts, ba
     the template shape. Time edges use the caller's time units.
     """
     import numpy as np
+    from tdpy.numerics import has_masked_or_complex_values
     from tdpy.serialization import write_fits
 
+    if any(has_masked_or_complex_values(value) for value in (bin_edges, observed_counts, baseline_counts)):
+        raise ValueError("time-series inputs must be unmasked and real")
     bin_edges = np.asarray(bin_edges, dtype=float)
     observed_counts = np.asarray(observed_counts, dtype=float)
     if (bin_edges.ndim != 1 or observed_counts.ndim != 1
             or bin_edges.size != observed_counts.size + 1
-            or not np.isfinite(bin_edges).all() or np.any(np.diff(bin_edges) <= 0.0)):
+            or not np.isfinite(bin_edges).all() or has_nonpositive_adjacent_difference(bin_edges)):
         raise ValueError("bin edges must be finite, strictly increasing, and bracket every count")
     if not np.isfinite(observed_counts).all():
         raise ValueError("observed counts must be finite")
@@ -115,7 +120,7 @@ def save_example_figure(figure, example_root: Path, name: str, typefileplot: str
         raise ValueError("typefileplot must be 'png' or 'pdf'")
     import matplotlib.pyplot as plt
 
-    path = Path(example_root) / "visuals" / f"{name}.{typefileplot}"
+    path = prefix_visual_filename(Path(example_root) / "visuals" / f"{name}.{typefileplot}")
     path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Writing to {path}...")
     figure.savefig(path, dpi=300 if typefileplot == "png" else None, bbox_inches="tight")
@@ -147,7 +152,7 @@ def load_example_namespace(relative_path: str) -> dict[str, object]:
     """Return live example globals without running its command-line entry point."""
     script = Path(__file__).resolve().parents[1] / "examples" / relative_path
     print(f"Reading from {script}...")
-    name = f"pcat_example_{hashlib.sha256(relative_path.encode()).hexdigest()[:16]}_{next(_EXAMPLE_LOAD_IDS)}"
+    name = f"pcat_example_{sha256_bytes(relative_path.encode())[:16]}_{next(_EXAMPLE_LOAD_IDS)}"
     specification = importlib.util.spec_from_file_location(name, script)
     if specification is None or specification.loader is None:
         raise ImportError(f"Unable to load PCAT example {relative_path}")
@@ -201,6 +206,9 @@ def display_example_visuals(relative_directory: str, *patterns: str) -> None:
     for pathvisual in sorted(listrootvisual):
         for name in ("proposal_activity.gif", "proposal_sequence.gif", "proposal_candidates.gif"):
             figure_path = pathvisual / "post" / "anim" / name
+            prefixed_path = figure_path.with_name("pcat_" + name)
+            if prefixed_path.is_file():
+                figure_path = prefixed_path
             if not figure_path.is_file() or figure_path in listpathdisplay:
                 continue
             print(f"Reading from {figure_path}...")
@@ -237,7 +245,7 @@ def display_posterior_maps(
     for channel in channels:
         data_map = np.sum(counts[channel], axis=-1).reshape(grid_shape)
         model_map = np.median(np.sum(models[:, channel], axis=-1), axis=0).reshape(grid_shape)
-        residual_map = (data_map - model_map) / np.sqrt(np.maximum(model_map, 1.0))
+        residual_map = count_residual(data_map, model_map)
         stretch_scale = max(float(np.median(data_map[data_map > 0.0])) if np.any(data_map > 0.0) else 1.0, 1.0)
         stretch_maximum = np.arcsinh(max(float(data_map.max()), float(model_map.max())) / stretch_scale)
         figure, axes = plt.subplots(1, 3, figsize=(10.0, 3.3), constrained_layout=True)

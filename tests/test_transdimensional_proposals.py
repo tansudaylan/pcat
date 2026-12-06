@@ -30,7 +30,7 @@ def test_voigt_split_merge_run_records_proposal_durations(tmp_path):
     # per-sweep totals are durations [s], not clock readings
     assert np.all(durations > 0.) and np.all(durations < 1.)
     np.testing.assert_allclose(np.exp(np.minimum(log_acceptance, 0.)), acceptance)
-    animation_path = tmp_path / 'pcat_runs' / 'voigt_spmr' / 'visuals' / 'post' / 'anim' / 'proposal_activity.gif'
+    animation_path = tmp_path / 'pcat_runs' / 'voigt_spmr' / 'visuals' / 'post' / 'anim' / 'pcat_proposal_activity.gif'
     assert animation_path.is_file()
     with Image.open(animation_path) as animation:
         assert animation.n_frames > 1

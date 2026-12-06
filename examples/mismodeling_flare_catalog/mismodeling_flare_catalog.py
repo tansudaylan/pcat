@@ -21,39 +21,47 @@ from __future__ import annotations
 from tdpy.verbosity import print
 
 import argparse
-from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from tdpy.angles import arcseconds_to_radians
 from tdpy.cli import add_plot_arguments, add_smoke_argument
+from tdpy.numerics import arithmetic_midpoint, gaussian_peak_profile, has_masked_or_complex_values
+from tdpy.paths import utc_roundtrip_second_timestamp
+from tdpy.serialization import file_sha256
+from tdpy.statistics import count_residual, standard_gaussian_integral, sum_of_squares, sum_squared_residuals_over_variance
+from tdpy.time_units import minutes_per_day
 
 from pcat.demo import write_time_series_fits
+from pcat.paths import prefix_visual_filename
 from pcat.main import readfile, retr_pathrun
 from pcat.time_series import evaluate_flare_profile
+
+from tdpy.exoplanet import unwrapped_orbital_angle
 
 EXAMPLE_PATH = Path(__file__).resolve().parent
 VISUAL_PATH = EXAMPLE_PATH / "visuals"
 TIME_OFFSET = 1.0  # [day], keeps the time axis away from zero for PCAT's geometric binning
 DURATION = 1.0  # [day]
-CADENCE = 2.0 / 1440.0  # [day]
+MINUTES_PER_DAY = minutes_per_day()  # [minute / day]
+CADENCE = 2.0 / MINUTES_PER_DAY  # [day]
 BASELINE = 5000.0  # [counts per bin], mean quiescent level
 MODULATION_AMPLITUDE = 0.02  # fractional rotational modulation in light curve B
 MODULATION_PERIOD = 0.45  # [day]
 INJECTED = {
     "elin": TIME_OFFSET + np.array([0.15, 0.38, 0.62, 0.84]),  # [day], peak times
     "flux": np.array([2200.0, 1500.0, 2600.0, 1800.0]),  # [counts per bin], peak excess
-    "scalrise": np.array([5.0, 4.0, 7.0, 6.0]) / 1440.0,  # [day]
-    "scalfall": np.array([40.0, 25.0, 55.0, 30.0]) / 1440.0,  # [day]
+    "scalrise": np.array([5.0, 4.0, 7.0, 6.0]) / MINUTES_PER_DAY,  # [day]
+    "scalfall": np.array([40.0, 25.0, 55.0, 30.0]) / MINUTES_PER_DAY,  # [day]
 }
 # identical priors for every fit, wide enough that extra or merged components are allowed
 LIMITS = {
     "flux": (200.0, 1.0e4),  # [counts per bin]
-    "scalrise": (2.0 / 1440.0, 15.0 / 1440.0),  # [day]
-    "scalfall": (6.0 / 1440.0, 90.0 / 1440.0),  # [day]
-    "fwhm": (2.0 / 1440.0, 120.0 / 1440.0),  # [day]
+    "scalrise": (2.0 / MINUTES_PER_DAY, 15.0 / MINUTES_PER_DAY),  # [day]
+    "scalfall": (6.0 / MINUTES_PER_DAY, 90.0 / MINUTES_PER_DAY),  # [day]
+    "fwhm": (2.0 / MINUTES_PER_DAY, 120.0 / MINUTES_PER_DAY),  # [day]
 }
 # (run name, light curve, fitted flare profile, fitted baseline, legend label)
 FITS = (
@@ -71,12 +79,12 @@ MAXIMUM_NUMBER = 24
 def simulate_light_curves(seed: int = 3) -> dict:
     """Return time bin edges and centers [day], the two quiescent levels, and Poisson counts."""
     edges = TIME_OFFSET + np.arange(int(round(DURATION / CADENCE)) + 1) * CADENCE  # [day]
-    time = 0.5 * (edges[1:] + edges[:-1])  # [day]
+    time = arithmetic_midpoint(edges[1:], edges[:-1])  # [day]
     flares = evaluate_flare_profile(time, "flarfred", INJECTED["flux"], INJECTED["elin"],
                                     rise_time=INJECTED["scalrise"], decay_time=INJECTED["scalfall"]).sum(axis=1)
     baselines = {
         "constant": np.full(time.size, BASELINE),
-        "modulated": BASELINE * (1.0 + MODULATION_AMPLITUDE * np.sin(2.0 * np.pi * (time - TIME_OFFSET) / MODULATION_PERIOD)),
+        "modulated": BASELINE * (1.0 + MODULATION_AMPLITUDE * np.sin(unwrapped_orbital_angle(time - TIME_OFFSET, MODULATION_PERIOD))),
     }
     random = np.random.default_rng(seed)
     counts = {"A": random.poisson(baselines["constant"] + flares).astype(float),
@@ -107,7 +115,7 @@ def run_fit(light_curves: dict, run_name: str, light_curve: str, profile: str, b
         dictfitt={"typeelem": ["lghtlinevoig"], "spectype": [profile], "listnamediff": ["back0000"],
                   "sbrtbacknorm": [baseline_template]},
         limtparaelem={name: LIMITS[name] for name in ("flux", *shape_names)},
-        maxmgangdata=100.0 / (3600.0 * 180.0 / np.pi),  # [rad], unused for non-spatial data
+        maxmgangdata=arcseconds_to_radians(100.0),  # [rad], unused for non-spatial data
         anlytype="spec", fittminmnumbelempop0=0, fittmaxmnumbelempop0=MAXIMUM_NUMBER,
         inittype="rand", typeseed=0, numbproc=NUMBER_CHAINS if number_chains is None else number_chains,
         probtran=0.5, probspmr=0.3, radispmr=0.01,  # [day]
@@ -122,8 +130,8 @@ def run_fit(light_curves: dict, run_name: str, light_curve: str, profile: str, b
 
 def calculate_residual_diagnostics(counts, posterior_models, rng, number_replicates):
     """Compare Pearson residual and total chi-squared shapes with Gaussian references."""
-    if np.ma.is_masked(counts) or np.ma.is_masked(posterior_models):
-        raise ValueError("counts and posterior models must contain measured values")
+    if has_masked_or_complex_values(counts) or has_masked_or_complex_values(posterior_models):
+        raise ValueError("counts and posterior models must contain unmasked real values")
     counts = np.asarray(counts, dtype=float)
     posterior_models = np.asarray(posterior_models, dtype=float)
     if counts.ndim != 1 or counts.size == 0 or posterior_models.ndim != 2 or posterior_models.shape[1] != counts.size:
@@ -136,13 +144,13 @@ def calculate_residual_diagnostics(counts, posterior_models, rng, number_replica
 
     model = np.median(posterior_models, axis=0)
     variance = np.maximum(model, 1.0)
-    residual = (counts - model) / np.sqrt(variance)
-    chi2_total = float(np.sum(residual**2))
+    residual = count_residual(counts, model, variance=variance)
+    chi2_total = float(sum_of_squares(residual))
     index = rng.integers(posterior_models.shape[0], size=number_replicates)
     predictive_model = posterior_models[index]
     predictive_counts = rng.poisson(predictive_model)
-    chi2_predictive = np.sum(
-        (predictive_counts - model[None, :])**2 / variance[None, :], axis=1
+    chi2_predictive = sum_squared_residuals_over_variance(
+        predictive_counts - model[None, :], variance[None, :], axis=1
     )
     return {
         "model": model,
@@ -164,7 +172,7 @@ def summarize(light_curves: dict, posteriors: dict) -> dict:
     for run_name, light_curve, *_ in FITS:
         posterior = posteriors[run_name]
         counts = light_curves["counts"][light_curve]
-        models = np.asarray(posterior.listpostcntpmodl)[:, :, 0, 0]  # [counts per bin]
+        models = np.asanyarray(posterior.listpostcntpmodl)[:, :, 0, 0]  # [counts per bin]
         diagnostics = calculate_residual_diagnostics(
             counts, models, rng, NUMBER_PREDICTIVE_REPLICATES
         )
@@ -180,8 +188,7 @@ def summarize(light_curves: dict, posteriors: dict) -> dict:
 def gaussian_density(values, mean, standard_deviation):
     """Evaluate a Gaussian probability density on ``values``."""
     standard_deviation = max(float(standard_deviation), 1e-12)
-    standardized = (values - mean) / standard_deviation
-    return np.exp(-0.5 * standardized**2) / (standard_deviation * np.sqrt(2.0 * np.pi))
+    return gaussian_peak_profile(values, mean, standard_deviation) / (standard_deviation * standard_gaussian_integral(use_numpy=True))
 
 
 def plot_residual_chi2_shapes(summary: dict, typefileplot: str, time_tag=None) -> Path:
@@ -252,7 +259,7 @@ def plot_light_curve_fits(light_curves: dict, summary: dict, light_curve: str, t
         model = summary[run_name]["model"]
         axes[0].plot(hours, model, color=color, lw=1.2,
                      label=f"{label}, {summary[run_name]['mean_number']:.1f} flares on average")
-        residual = (counts - model) / np.sqrt(np.maximum(model, 1.0))
+        residual = count_residual(counts, model)
         axis.plot(hours, residual, color="black",
               marker=".", markersize=2, linestyle="none")
         axis.axhline(0.0, color="black", lw=0.6)
@@ -327,6 +334,7 @@ def plot_catalog_size(posteriors: dict, typefileplot: str, time_tag=None) -> Pat
 def save(figure, name: str, typefileplot: str, time_tag=None) -> Path:
     suffix = f"_{time_tag}" if time_tag else ""
     path = VISUAL_PATH / f"{name}{suffix}.{typefileplot}"
+    path = prefix_visual_filename(path)
     if path.exists():
         raise FileExistsError(f"Refusing to overwrite misspecification figure {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -338,9 +346,7 @@ def save(figure, name: str, typefileplot: str, time_tag=None) -> Path:
 
 def run_example(numbswep: int = 40000, typefileplot: str = "png", *, time_tag=None, number_chains=None) -> dict:
     """Run all four fits and write the comparison figures."""
-    time_tag = time_tag or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if datetime.strptime(time_tag, "%Y%m%d_%H%M%S").strftime("%Y%m%d_%H%M%S") != time_tag:
-        raise ValueError("time_tag must use YYYYMMDD_HHMMSS")
+    time_tag = utc_roundtrip_second_timestamp(time_tag)
     if numbswep < 40 or typefileplot not in {"png", "pdf"}:
         raise ValueError("At least 40 sweeps and a PNG or PDF output are required")
     number_chains = NUMBER_CHAINS if number_chains is None else number_chains
@@ -366,7 +372,7 @@ def run_example(numbswep: int = 40000, typefileplot: str = "png", *, time_tag=No
         plot_residual_chi2_shapes(summary, typefileplot, time_tag),
     ]
     record = {"time_tag": time_tag, "sweeps_per_chain": numbswep, "chains": number_chains,
-              "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+              "source_sha256": file_sha256(Path(__file__)),
               "assumptions": "Seeded Poisson counts with four injected FRED flares; short runs verify integration rather than convergence.",
               "fits": {name: {key: value.tolist() if isinstance(value, np.ndarray) else value
                               for key, value in summary[name].items()} for name, *_ in FITS}}
